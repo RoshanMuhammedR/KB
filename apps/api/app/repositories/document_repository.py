@@ -1,0 +1,48 @@
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.document import Document
+from app.models.source import Source, SourceStatus, SourceType
+
+
+class DocumentRepository:
+    def __init__(self, db: AsyncSession) -> None:
+        self.db = db
+
+    async def create_source(self, user_id: uuid.UUID, source_type: SourceType, identifier: str) -> Source:
+        source = Source(user_id=user_id, type=source_type, identifier=identifier)
+        self.db.add(source)
+        await self.db.flush()
+        return source
+
+    async def set_source_status(self, source: Source, status: SourceStatus) -> None:
+        source.status = status
+        await self.db.flush()
+
+    async def create_document(
+        self,
+        source_id: uuid.UUID,
+        user_id: uuid.UUID,
+        title: str,
+        raw_text_length: int,
+        mega_path: str | None = None,
+    ) -> Document:
+        document = Document(
+            source_id=source_id,
+            user_id=user_id,
+            title=title,
+            raw_text_length=raw_text_length,
+            mega_path=mega_path,
+        )
+        self.db.add(document)
+        await self.db.flush()
+        return document
+
+    async def list_for_user(self, user_id: uuid.UUID) -> list[Document]:
+        result = await self.db.execute(
+            select(Document).where(Document.user_id == user_id).order_by(Document.created_at.desc())
+        )
+        return list(result.scalars().all())
+
