@@ -83,12 +83,11 @@ def upgrade() -> None:
         sa.Column("content", sa.Text(), nullable=False),
         sa.Column("chunk_index", sa.Integer(), nullable=False),
         sa.Column("token_count", sa.Integer(), nullable=False),
-        sa.Column("embedding", Vector(1536), nullable=False),
+        sa.Column("embedding", Vector(4096), nullable=False),
         sa.Column("metadata", postgresql.JSONB(), nullable=False, server_default="{}"),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
     op.create_index("ix_chunks_document_id", "chunks", ["document_id"])
-    op.execute("CREATE INDEX ix_chunks_embedding ON chunks USING ivfflat (embedding vector_cosine_ops)")
 
     op.create_table(
         "chat_sessions",
@@ -116,7 +115,7 @@ def downgrade() -> None:
     op.drop_table("messages")
     op.drop_index("ix_chat_sessions_user_id", table_name="chat_sessions")
     op.drop_table("chat_sessions")
-    op.drop_index("ix_chunks_embedding", table_name="chunks")
+    op.execute("DROP INDEX IF EXISTS ix_chunks_embedding")
     op.drop_index("ix_chunks_document_id", table_name="chunks")
     op.drop_table("chunks")
     op.drop_index("ix_documents_user_id", table_name="documents")

@@ -1,0 +1,19 @@
+{
+  "name": "@kb/api",
+  "private": true,
+  "scripts": {
+    "setup": "PIP_DISABLE_PIP_VERSION_CHECK=1 python3 scripts/setup_env.py",
+    "dev": "pnpm run setup && ../../.venv/bin/python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000",
+    "start": "pnpm run setup && ../../.venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}",
+    "build": "pnpm run setup && ../../.venv/bin/python -m compileall app scripts",
+    "test": "pnpm run setup && cd ../.. && .venv/bin/python -m pytest apps/api/tests/unit",
+    "queue:inspect": "pnpm run setup && PYTHONPATH=. ../../.venv/bin/python scripts/queue_inspect.py",
+    "queue:enqueue-pending": "pnpm run setup && PYTHONPATH=. ../../.venv/bin/python scripts/enqueue_queued_jobs.py",
+    "db:init": "pnpm run setup && PYTHONPATH=. ../../.venv/bin/python scripts/db_init.py && ../../.venv/bin/python -m alembic upgrade head",
+    "db:migrate": "pnpm run setup && ../../.venv/bin/python -m alembic upgrade head",
+    "db:migration": "pnpm run setup && ../../.venv/bin/python -m alembic revision --autogenerate",
+    "db:current": "pnpm run setup && ../../.venv/bin/python -m alembic current",
+    "db:sql": "pnpm run setup && ../../.venv/bin/python -m alembic upgrade head --sql",
+    "db:vector:install": "brew list pgvector >/dev/null 2>&1 || brew install pgvector"
+  }
+}

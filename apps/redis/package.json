@@ -1,0 +1,10 @@
+{
+  "name": "@kb/redis",
+  "private": true,
+  "scripts": {
+    "dev": "python3 ../api/scripts/redis_dev.py",
+    "start": "python3 ../api/scripts/redis_dev.py",
+    "build": "node -e \"console.log('Redis dev package has no build')\"",
+    "test": "node -e \"console.log('Redis dev package has no tests')\""
+  }
+}

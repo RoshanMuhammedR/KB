@@ -1,0 +1,31 @@
+{
+  "name": "kb-monorepo",
+  "private": true,
+  "packageManager": "pnpm@11.7.0",
+  "scripts": {
+    "dev": "turbo dev",
+    "build": "turbo build",
+    "start": "turbo start",
+    "test": "turbo test",
+    "setup": "turbo setup",
+    "api:dev": "pnpm --filter @kb/api dev",
+    "api:start": "pnpm --filter @kb/api start",
+    "worker:dev": "pnpm --filter @kb/worker dev",
+    "worker:start": "pnpm --filter @kb/worker start",
+    "redis:dev": "pnpm --filter @kb/redis dev",
+    "queue:inspect": "pnpm --filter @kb/api queue:inspect",
+    "queue:enqueue-pending": "pnpm --filter @kb/api queue:enqueue-pending",
+    "db:init": "pnpm --filter @kb/api db:init",
+    "db:dev:init": "pnpm --filter @kb/api db:init",
+    "db:migrate": "pnpm --filter @kb/api db:migrate",
+    "db:dev:migrate": "pnpm --filter @kb/api db:migrate",
+    "db:migration": "pnpm --filter @kb/api db:migration",
+    "db:dev:migration": "pnpm --filter @kb/api db:migration",
+    "db:current": "pnpm --filter @kb/api db:current",
+    "db:sql": "pnpm --filter @kb/api db:sql",
+    "db:vector:install": "pnpm --filter @kb/api db:vector:install"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.4"
+  }
+}

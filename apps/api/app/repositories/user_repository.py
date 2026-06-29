@@ -17,9 +17,8 @@ class UserRepository:
     async def get_by_id(self, user_id: uuid.UUID) -> User | None:
         return await self.db.get(User, user_id)
 
-    async def create(self, email: str, hashed_password: str) -> User:
-        user = User(email=email.lower(), hashed_password=hashed_password)
+    async def create(self, email: str, hashed_password: str, name: str | None = None) -> User:
+        user = User(email=email.lower(), hashed_password=hashed_password, name=name)
         self.db.add(user)
         await self.db.flush()
         return user
-

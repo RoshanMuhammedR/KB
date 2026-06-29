@@ -1,0 +1,11 @@
+{
+  "name": "@kb/worker",
+  "private": true,
+  "scripts": {
+    "setup": "PIP_DISABLE_PIP_VERSION_CHECK=1 python3 ../api/scripts/setup_env.py",
+    "dev": "pnpm run setup && cd ../api && PYTHONPATH=. ../../.venv/bin/python scripts/wait_for_redis.py && PYTHONPATH=. ../../.venv/bin/python scripts/enqueue_queued_jobs.py && PYTHONPATH=. ../../.venv/bin/python -m dramatiq app.workers.ingestion_worker --processes 1 --threads 2",
+    "start": "pnpm run setup && cd ../api && PYTHONPATH=. ../../.venv/bin/python scripts/wait_for_redis.py && PYTHONPATH=. ../../.venv/bin/python scripts/enqueue_queued_jobs.py && PYTHONPATH=. ../../.venv/bin/python -m dramatiq app.workers.ingestion_worker --processes ${WORKER_PROCESSES:-1} --threads ${WORKER_THREADS:-4}",
+    "build": "pnpm run setup && cd ../api && ../../.venv/bin/python -m compileall app/workers app/queue scripts",
+    "test": "node -e \"console.log('Worker tests are covered by @kb/api')\""
+  }
+}

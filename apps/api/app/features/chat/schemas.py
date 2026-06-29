@@ -1,3 +1,6 @@
+from datetime import datetime
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -10,8 +13,12 @@ class ChatRequest(BaseModel):
 class ChatCitation(BaseModel):
     chunk_id: str
     document_id: str
+    document_title: str | None = None
+    source_type: str | None = None
+    snippet: str | None = None
+    locator: str | None = None
     score: float
-    metadata: dict[str, object]
+    metadata: dict[str, Any]
 
 
 class ChatResponse(BaseModel):
@@ -19,3 +26,17 @@ class ChatResponse(BaseModel):
     answer: str
     citations: list[ChatCitation]
 
+
+class ChatSessionResponse(BaseModel):
+    id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChatMessageResponse(BaseModel):
+    id: str
+    role: str
+    content: str
+    citations: list[dict[str, Any]]
+    created_at: datetime

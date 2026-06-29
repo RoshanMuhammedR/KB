@@ -1,0 +1,20 @@
+{
+  "name": "@kb/web",
+  "private": true,
+  "scripts": {
+    "clean": "rm -rf .next",
+    "dev": "pnpm run clean && next dev --hostname 127.0.0.1 --port 3000",
+    "build": "pnpm run clean && next build",
+    "start": "next start --hostname 0.0.0.0 --port ${PORT:-3000}",
+    "test": "node -e \"console.log('No web unit tests yet')\""
+  },
+  "dependencies": {
+    "lucide-react": "0.516.0",
+    "next": "15.3.5",
+    "react": "19.0.0",
+    "react-dom": "19.0.0",
+    "sonner": "2.0.3",
+    "zustand": "5.0.6"
+  },
+  "devDependencies": {}
+}

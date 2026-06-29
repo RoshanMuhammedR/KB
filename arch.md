@@ -2,16 +2,37 @@
 
 ## Monorepo Layout
 
+The product is wrapped as a Turbo + pnpm workspace. Root commands such as
+`pnpm run dev`, `pnpm run db:init`, and `pnpm run start` fan out to workspace
+packages, so local development and hosting can use the same command surface.
+
 ```text
 apps/
   api/      FastAPI backend
-  web/      reserved for a future Next.js app
-docs/       future cross-app docs
+  web/      Next.js Saga frontend
+  worker/   Dramatiq ingestion worker
+  redis/    local Redis dev helper
 ```
 
-The backend is feature-oriented under `apps/api/app/features` so future sources
-like PDF, Notion, GitHub, and Google Docs can be added as source adapters
-without rewriting ingestion, retrieval, or API routing.
+The backend is feature-oriented under `apps/api/app/features` so sources can be
+added as source adapters without rewriting ingestion, retrieval, or API routing.
+The frontend is an app-router Next.js app using Zustand for auth, workspace,
+jobs, and chat state.
+
+## Runtime Services
+
+```text
+web       Next.js UI
+api       FastAPI HTTP API
+worker    Dramatiq worker process
+redis     queue broker
+postgres  durable app data + pgvector chunks
+```
+
+In local development, `pnpm run dev` starts all workspace dev processes. In
+production, run `web`, `api`, `worker`, `redis`, and `postgres` as separate
+services. Postgres is always the source of truth for job state; Redis is only
+used to dispatch work to workers.
 
 ## Request Lifecycle
 
@@ -28,19 +49,57 @@ flowchart LR
 Every protected route resolves a real user from the access token. Repository
 queries scope rows by `user_id` so documents, chunks, and chats remain isolated.
 
+Public API routes live under `/api` with no version segment. The current main
+route groups are:
+
+- `/auth` for signup, login, refresh, and current user.
+- `/sources` for source catalog and ingestion job creation.
+- `/jobs` for job list, retry, cancel, and clear-completed actions.
+- `/documents` for library list and document deletion.
+- `/chat` for ask/continue, sessions, messages, and deletion.
+- `/retrieval` and `/providers` for direct backend utilities.
+
 ## Ingestion Pipeline
 
 ```mermaid
 flowchart TD
-  User["POST /sources/youtube"] --> Source["YouTubeSource"]
-  Source --> Transcript["LangChain YouTube loader boundary"]
-  Transcript --> Chunker["TokenChunker"]
+  User["POST /sources/url or /sources/file"] --> API["FastAPI"]
+  API --> Job["ingestion_jobs row"]
+  API --> Redis["Redis queue"]
+  Redis --> Worker["Dramatiq worker"]
+  Worker --> Source["Source adapter"]
+  Source --> Chunker["TokenChunker"]
   Chunker --> Embed["EmbeddingProvider"]
   Embed --> Store["documents + chunks tables"]
+  Worker --> Job
 ```
 
-LangChain is only used at the YouTube transcript boundary. Raw LangChain
-documents are converted into `RawDocument` immediately.
+Postgres is the durable job state and Redis is only the dispatch layer. The
+worker re-enqueues queued DB jobs when it starts, so queue loss does not erase
+job history. LangChain is only used at the YouTube transcript boundary. Raw
+LangChain documents are converted into `RawDocument` immediately.
+
+The active source adapters are:
+
+- `youtube`: YouTube transcript ingestion.
+- `github`: public GitHub repository README/docs/text ingestion.
+- `pdf`: server-side PDF text extraction.
+- `local_file`: `.txt`, `.md`, and `.markdown` uploads.
+
+Website, Notion, Google Docs, audio, DOCX, and other source types are exposed as
+coming-soon UI options only. They are not active ingestion adapters yet.
+
+Job lifecycle:
+
+```text
+queued -> running -> completed
+queued -> running -> failed
+failed/cancelled -> queued, when retried
+```
+
+Queued jobs can be cancelled before a worker starts them. Failed or cancelled
+jobs can be retried; retry resets the Postgres job row and enqueues a new Redis
+message.
 
 ## Retrieval Pipeline
 
@@ -52,8 +111,14 @@ flowchart TD
   Rank --> Response["Retrieved chunks"]
 ```
 
-The embedding model and vector dimensions are environment-driven. The initial
-migration uses `1536`, matching `text-embedding-3-small`.
+The embedding model and vector dimensions are environment-driven. Current local
+defaults use `baai/bge-en-icl` with `4096` dimensions.
+
+Because pgvector `ivfflat` indexes do not support vectors above 2000 dimensions,
+the current 4096-dimension setup uses exact cosine ordering rather than an ANN
+index. If the embedding provider/model changes, update `EMBEDDING_MODEL`,
+`EMBEDDING_DIMENSIONS`, and add a migration for the `chunks.embedding` vector
+dimension.
 
 ## Chat Pipeline
 
@@ -69,11 +134,48 @@ flowchart TD
 The graph boundary is intentionally small so a richer LangGraph workflow can
 replace `features/chat/graph.py` without route churn.
 
+Chat citations are stored with assistant messages and include display-ready
+metadata: document title, source type, snippet, score, and locator metadata.
+The frontend renders citations as compact badges and opens citation details in
+a side drawer.
+
+## Queue Operations
+
+The queue commands are exposed through pnpm from the repo root:
+
+```bash
+pnpm run redis:dev
+pnpm run worker:dev
+pnpm run queue:inspect
+pnpm run queue:enqueue-pending
+```
+
+`queue:inspect` reads Dramatiq Redis keys and prints queue counts.
+`queue:enqueue-pending` scans Postgres for `queued` ingestion jobs and dispatches
+them into Redis again. The worker runs this same pending-job enqueue step on
+startup.
+
+## Configuration
+
+Important backend environment variables:
+
+- `DATABASE_URL`: async Postgres URL.
+- `REDIS_URL`: Redis broker URL for Dramatiq.
+- `INGESTION_QUEUE_NAME`: queue name, default `ingestion`.
+- `JWT_SECRET_KEY`: JWT signing key.
+- `AICREDITS_API_KEY`, `AICREDITS_BASE_URL`: provider access.
+- `LLM_MODEL`: chat model.
+- `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`: embedding model and vector size.
+- `CORS_ORIGINS`: allowed frontend origins.
+
 ## Adding A Source
 
 1. Create `apps/api/app/features/sources/<name>/source.py`.
 2. Implement `BaseSource.load`, `extract_text`, and `metadata`.
-3. Add an API route or service method that calls the same ingestion pipeline.
+3. Add the source to `features/sources/catalog.py`.
+4. Wire detection/dispatch in `DocumentService`.
+5. Keep ingestion work in the worker path; API routes should create a DB job
+   and enqueue it.
 
 ## Adding A Provider
 
@@ -81,4 +183,3 @@ replace `features/chat/graph.py` without route churn.
 2. Register it in the matching `factory.py`.
 3. Select it with `EMBEDDING_PROVIDER` or `LLM_PROVIDER`.
 4. If embedding dimensions change, create a new migration and re-ingest data.
-

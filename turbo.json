@@ -1,0 +1,37 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "tasks": {
+    "setup": {
+      "cache": false
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "start": {
+      "cache": false,
+      "persistent": true
+    },
+    "build": {
+      "outputs": []
+    },
+    "test": {
+      "outputs": []
+    },
+    "db:init": {
+      "cache": false
+    },
+    "db:migrate": {
+      "cache": false
+    },
+    "db:migration": {
+      "cache": false
+    },
+    "db:current": {
+      "cache": false
+    },
+    "db:sql": {
+      "cache": false
+    }
+  }
+}

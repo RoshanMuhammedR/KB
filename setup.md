@@ -4,15 +4,15 @@
 
 - Python 3.12+
 - PostgreSQL with the `pgvector` extension
+- Redis for ingestion queue dispatch
 - MEGA account and `megacmd`, if enabling raw source storage
 
 ## Install
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+pnpm install
 cp .env.example .env
+pnpm run setup
 ```
 
 Edit `.env` with your local database URL, JWT secret, AICredits key, model
@@ -23,46 +23,86 @@ names, and optional MEGA credentials.
 Create the database and enable migrations:
 
 ```bash
-createdb kb_db
-cd apps/api
-alembic upgrade head
+pnpm run db:init
 ```
 
-The first migration runs `CREATE EXTENSION IF NOT EXISTS vector`.
+`db:init` creates the configured local database if it is missing, then runs
+Alembic. The first migration runs `CREATE EXTENSION IF NOT EXISTS vector`.
 
 ## Run
 
 ```bash
-cd apps/api
-uvicorn app.main:app --reload
+pnpm run dev
 ```
 
-The API runs at `http://127.0.0.1:8000/api/v1`.
+The API runs at `http://127.0.0.1:8000/api`.
+The web app runs at `http://127.0.0.1:3000`.
+The local worker consumes ingestion jobs from Redis at `REDIS_URL`.
+
+## pnpm Commands
+
+```bash
+pnpm run dev
+pnpm run test
+pnpm run build
+pnpm run start
+pnpm run redis:dev
+pnpm run worker:dev
+pnpm run queue:inspect
+pnpm run queue:enqueue-pending
+pnpm run db:init
+pnpm run db:migrate
+pnpm run db:migration -- -m "add table"
+pnpm run db:current
+pnpm run db:sql
+pnpm run db:vector:install
+```
+
+These commands wrap Python, pip, Uvicorn, Dramatiq, Redis dev startup, pytest,
+and Alembic so day-to-day work stays on pnpm from the repo root.
 
 ## Example Requests
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/v1/auth/signup \
+curl -X POST http://127.0.0.1:8000/api/auth/signup \
   -H "Content-Type: application/json" \
   -d '{"email":"you@example.com","password":"password123"}'
 ```
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/v1/sources/youtube \
+curl -X POST http://127.0.0.1:8000/api/sources/youtube \
   -H "Authorization: Bearer <access-token>" \
   -H "Content-Type: application/json" \
   -d '{"url":"https://www.youtube.com/watch?v=VIDEO_ID"}'
 ```
 
+New ingestion should usually use the background job endpoints:
+
 ```bash
-curl -X POST http://127.0.0.1:8000/api/v1/retrieval \
+curl -X POST http://127.0.0.1:8000/api/sources/url \
+  -H "Authorization: Bearer <access-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://github.com/owner/repo","source_type":"github"}'
+```
+
+The API stores a row in `ingestion_jobs`, enqueues the job into Redis, and the
+Dramatiq worker updates the row as it runs.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/sources/file \
+  -H "Authorization: Bearer <access-token>" \
+  -F "file=@notes.md"
+```
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/retrieval \
   -H "Authorization: Bearer <access-token>" \
   -H "Content-Type: application/json" \
   -d '{"query":"What is this video about?","limit":5}'
 ```
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/v1/chat \
+curl -X POST http://127.0.0.1:8000/api/chat \
   -H "Authorization: Bearer <access-token>" \
   -H "Content-Type: application/json" \
   -d '{"message":"Summarize the key ideas"}'
@@ -71,6 +111,8 @@ curl -X POST http://127.0.0.1:8000/api/v1/chat \
 ## Environment Variables
 
 - `DATABASE_URL`: async SQLAlchemy database URL.
+- `REDIS_URL`: Redis broker URL for Dramatiq ingestion jobs.
+- `INGESTION_QUEUE_NAME`: Dramatiq queue name, defaults to `ingestion`.
 - `JWT_SECRET_KEY`: signing key for access and refresh JWTs.
 - `AICREDITS_API_KEY`: backend-only API key.
 - `AICREDITS_BASE_URL`: defaults to `https://api.aicredits.in/v1`.
@@ -92,7 +134,8 @@ carefully because MEGA can throttle automated traffic.
 ## Troubleshooting
 
 - `type "vector" does not exist`: install pgvector for your PostgreSQL version,
-  then rerun `alembic upgrade head`.
+  then rerun `pnpm run db:init`. On Homebrew Postgres, use
+  `pnpm run db:vector:install`.
 - async driver errors: confirm `DATABASE_URL` starts with
   `postgresql+asyncpg://` for the app.
 - Alembic connection errors: migrations convert the URL to `postgresql+psycopg://`.
@@ -100,4 +143,5 @@ carefully because MEGA can throttle automated traffic.
   verifying tokens.
 - AICredits failures: check the model is available on your account and that the
   key is only configured on the backend.
-
+- Jobs stay queued: confirm Redis and the worker are running with
+  `pnpm run queue:inspect`.

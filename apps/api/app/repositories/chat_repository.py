@@ -1,7 +1,8 @@
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.chat_session import ChatSession
@@ -25,6 +26,22 @@ class ChatRepository:
         await self.db.flush()
         return session
 
+    async def list_sessions(self, user_id: uuid.UUID) -> list[ChatSession]:
+        result = await self.db.execute(
+            select(ChatSession)
+            .where(ChatSession.user_id == user_id)
+            .order_by(ChatSession.updated_at.desc())
+        )
+        return list(result.scalars().all())
+
+    async def get_session_for_user(
+        self, chat_session_id: uuid.UUID, user_id: uuid.UUID
+    ) -> ChatSession | None:
+        result = await self.db.execute(
+            select(ChatSession).where(ChatSession.id == chat_session_id, ChatSession.user_id == user_id)
+        )
+        return result.scalar_one_or_none()
+
     async def add_message(
         self,
         chat_session_id: uuid.UUID,
@@ -39,6 +56,9 @@ class ChatRepository:
             citations=citations or [],
         )
         self.db.add(message)
+        session = await self.db.get(ChatSession, chat_session_id)
+        if session:
+            session.updated_at = datetime.now(UTC)
         await self.db.flush()
         return message
 
@@ -50,3 +70,8 @@ class ChatRepository:
         )
         return list(result.scalars().all())
 
+    async def delete_session(self, chat_session_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        result = await self.db.execute(
+            delete(ChatSession).where(ChatSession.id == chat_session_id, ChatSession.user_id == user_id)
+        )
+        return bool(result.rowcount)

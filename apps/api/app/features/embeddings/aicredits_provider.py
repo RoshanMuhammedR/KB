@@ -27,11 +27,20 @@ class AICreditsEmbeddingProvider(EmbeddingProvider):
 
         payload = response.json()
         try:
-            return [item["embedding"] for item in payload["data"]]
+            embeddings = [item["embedding"] for item in payload["data"]]
         except KeyError as exc:
             raise ProviderError("Embedding provider returned an unexpected response") from exc
+        self._validate_dimensions(embeddings)
+        return embeddings
 
     @property
     def dimensions(self) -> int:
         return settings.embedding_dimensions
 
+    def _validate_dimensions(self, embeddings: list[list[float]]) -> None:
+        for embedding in embeddings:
+            if len(embedding) != self.dimensions:
+                raise ProviderError(
+                    "Embedding provider returned "
+                    f"{len(embedding)} dimensions, but EMBEDDING_DIMENSIONS is {self.dimensions}"
+                )

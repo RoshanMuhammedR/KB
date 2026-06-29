@@ -5,7 +5,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config.settings import settings
 from app.db.base import Base
-from app.models import ChatSession, Chunk, Document, Message, Source, User
+from app.models import ChatSession, Chunk, Document, IngestionJob, Message, Source, User
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url.replace("+asyncpg", "+psycopg"))
@@ -46,4 +46,3 @@ if context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()
-
