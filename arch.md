@@ -10,7 +10,7 @@ packages, so local development and hosting can use the same command surface.
 apps/
   api/      FastAPI backend
   web/      Next.js Saga frontend
-  worker/   Dramatiq ingestion worker
+  worker/   Celery ingestion worker
   redis/    local Redis dev helper
 ```
 
@@ -24,7 +24,7 @@ jobs, and chat state.
 ```text
 web       Next.js UI
 api       FastAPI HTTP API
-worker    Dramatiq worker process
+worker    Celery worker process
 redis     queue broker
 postgres  durable app data + pgvector chunks
 ```
@@ -66,7 +66,7 @@ flowchart TD
   User["POST /sources/url or /sources/file"] --> API["FastAPI"]
   API --> Job["ingestion_jobs row"]
   API --> Redis["Redis queue"]
-  Redis --> Worker["Dramatiq worker"]
+  Redis --> Worker["Celery worker"]
   Worker --> Source["Source adapter"]
   Source --> Chunker["TokenChunker"]
   Chunker --> Embed["EmbeddingProvider"]
@@ -148,20 +148,27 @@ pnpm run redis:dev
 pnpm run worker:dev
 pnpm run queue:inspect
 pnpm run queue:enqueue-pending
+pnpm run queue:ui
 ```
 
-`queue:inspect` reads Dramatiq Redis keys and prints queue counts.
+`queue:inspect` reads Celery Redis keys and prints queue counts.
 `queue:enqueue-pending` scans Postgres for `queued` ingestion jobs and dispatches
 them into Redis again. The worker runs this same pending-job enqueue step on
 startup.
+`queue:ui` starts Flower, the standard Celery dashboard, at
+`http://127.0.0.1:5555`.
+Local development enables Flower's unauthenticated API for convenience. Do not
+expose that setting publicly; use Flower auth or an authenticated internal
+network/proxy in production.
 
 ## Configuration
 
 Important backend environment variables:
 
 - `DATABASE_URL`: async Postgres URL.
-- `REDIS_URL`: Redis broker URL for Dramatiq.
+- `REDIS_URL`: Redis broker/result URL for Celery.
 - `INGESTION_QUEUE_NAME`: queue name, default `ingestion`.
+- `FLOWER_PORT`, `FLOWER_UNAUTHENTICATED_API`: local Flower dashboard config.
 - `JWT_SECRET_KEY`: JWT signing key.
 - `AICREDITS_API_KEY`, `AICREDITS_BASE_URL`: provider access.
 - `LLM_MODEL`: chat model.

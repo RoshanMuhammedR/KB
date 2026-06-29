@@ -7,7 +7,7 @@ Next.js frontend.
 
 - `apps/api` - FastAPI backend.
 - `apps/web` - Next.js Saga frontend.
-- `apps/worker` - Dramatiq ingestion worker.
+- `apps/worker` - Celery ingestion worker.
 - `apps/redis` - local Redis dev helper.
 
 ## Quick Start
@@ -31,7 +31,8 @@ pnpm run dev              # local Redis + API + worker + web dev servers
 pnpm run test             # backend unit tests
 pnpm run build            # backend/worker compile check + frontend build
 pnpm run start            # production-style Redis + API + worker + web processes
-pnpm run queue:inspect    # print Dramatiq Redis queue keys/counts
+pnpm run queue:inspect    # print Celery Redis queue keys/counts
+pnpm run queue:ui         # run Flower at http://127.0.0.1:5555
 pnpm run queue:enqueue-pending # re-enqueue queued DB jobs
 pnpm run db:init          # create local DB if needed, then migrate
 pnpm run db:migrate       # run Alembic migrations
@@ -61,6 +62,8 @@ command if your host supports one.
 Run API, web, worker, Redis, and Postgres as separate services in production.
 Postgres remains the source of truth for job state; Redis is used for queue
 dispatch.
+For production Flower access, put authentication in front of it or configure
+Flower auth instead of leaving `FLOWER_UNAUTHENTICATED_API=true`.
 
 ## Active Sources
 

@@ -14,6 +14,7 @@
     "worker:start": "pnpm --filter @kb/worker start",
     "redis:dev": "pnpm --filter @kb/redis dev",
     "queue:inspect": "pnpm --filter @kb/api queue:inspect",
+    "queue:ui": "pnpm --filter @kb/worker queue:ui",
     "queue:enqueue-pending": "pnpm --filter @kb/api queue:enqueue-pending",
     "db:init": "pnpm --filter @kb/api db:init",
     "db:dev:init": "pnpm --filter @kb/api db:init",

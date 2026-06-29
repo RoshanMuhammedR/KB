@@ -58,7 +58,7 @@ pnpm run db:sql
 pnpm run db:vector:install
 ```
 
-These commands wrap Python, pip, Uvicorn, Dramatiq, Redis dev startup, pytest,
+These commands wrap Python, pip, Uvicorn, Celery, Flower, Redis dev startup, pytest,
 and Alembic so day-to-day work stays on pnpm from the repo root.
 
 ## Example Requests
@@ -86,7 +86,7 @@ curl -X POST http://127.0.0.1:8000/api/sources/url \
 ```
 
 The API stores a row in `ingestion_jobs`, enqueues the job into Redis, and the
-Dramatiq worker updates the row as it runs.
+Celery worker updates the row as it runs.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/sources/file \
@@ -111,8 +111,10 @@ curl -X POST http://127.0.0.1:8000/api/chat \
 ## Environment Variables
 
 - `DATABASE_URL`: async SQLAlchemy database URL.
-- `REDIS_URL`: Redis broker URL for Dramatiq ingestion jobs.
-- `INGESTION_QUEUE_NAME`: Dramatiq queue name, defaults to `ingestion`.
+- `REDIS_URL`: Redis broker/result URL for Celery ingestion jobs.
+- `INGESTION_QUEUE_NAME`: Celery queue name, defaults to `ingestion`.
+- `FLOWER_PORT`: local Flower dashboard port, defaults to `5555`.
+- `FLOWER_UNAUTHENTICATED_API`: set to `true` for local Flower without auth.
 - `JWT_SECRET_KEY`: signing key for access and refresh JWTs.
 - `AICREDITS_API_KEY`: backend-only API key.
 - `AICREDITS_BASE_URL`: defaults to `https://api.aicredits.in/v1`.

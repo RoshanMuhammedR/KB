@@ -9,9 +9,20 @@ def main() -> None:
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     parsed = urlparse(settings.redis_url)
     print(f"Redis: {parsed.hostname or '127.0.0.1'}:{parsed.port or 6379}")
-    keys = sorted(client.scan_iter("dramatiq:*"))
+
+    queue_name = settings.ingestion_queue_name
+    print(f"{queue_name} [list] {client.llen(queue_name)}")
+
+    known_keys = [
+        "unacked",
+        "unacked_index",
+        f"_kombu.binding.{queue_name}",
+        "_kombu.binding.celery",
+    ]
+    celery_meta_keys = sorted(client.scan_iter("celery-task-meta-*"))
+    keys = [key for key in known_keys if client.exists(key)] + celery_meta_keys
     if not keys:
-        print("No Dramatiq queue keys found.")
+        print("No Celery metadata keys found.")
         return
 
     for key in keys:
