@@ -1,745 +1,719 @@
-# KB User-Flow Code Guide
+# KB Handover And Code Review Guide
 
-This guide expands `arch.md` from the user-flow point of view. It is not a file
-encyclopedia. Each section starts from what the user/operator does, then follows
-the exact frontend files, API routes, services, worker code, tables, and
-important functions involved.
+This document is meant to be handed to another LLM or engineer for a code
+review. It describes what the product does, how each user flow moves through
+the code, which files own each behavior, and where the likely bottlenecks or
+improvement opportunities are.
 
-Use this when you want to understand behavior or find bottlenecks.
-
-## 0. How To Read The System
-
-The repo is a Turbo monorepo:
+Use this as the review prompt:
 
 ```text
-apps/web      Next.js UI
-apps/api      FastAPI API + DB models + services + Celery task definitions
-apps/worker   Celery worker process wrapper
-apps/redis    local Redis dev helper
+You are reviewing a Turbo + pnpm monorepo for a RAG knowledge base called Saga.
+Read this handover first, then inspect the referenced files in the repository.
+Focus on correctness, scalability, security, deployment simplicity, data model
+quality, queue reliability, RAG quality, and frontend/backend contract issues.
+Return concrete improvements with file names, function names, risks, and a
+suggested implementation order.
 ```
 
-Runtime architecture:
+## 1. Product Summary
+
+Saga is a personal knowledge base. A user signs up, adds sources, waits for
+ingestion jobs to finish, sees processed documents in the library, then asks
+questions across those documents. The backend retrieves relevant chunks from
+Postgres/pgvector, sends them to an LLM, stores the chat messages, and returns
+answer citations to the frontend.
+
+Active source types:
+
+- YouTube URL: transcript ingestion.
+- GitHub public repository URL: README/docs/text files ingestion.
+- PDF upload: server-side text extraction.
+- Local text upload: `.txt`, `.md`, `.markdown`.
+
+Visible but disabled source types:
+
+- Website.
+- Notion.
+- Google Docs.
+- Audio.
+- Other document formats.
+
+The API prefix is `/api`. There is no `/api/v1`.
+
+## 2. Monorepo Shape
+
+The repo is a Turbo workspace controlled from the root with pnpm.
 
 ```text
-User -> Next.js web -> FastAPI API -> Postgres
-                              |
-                              v
-                            Redis -> Celery worker -> Postgres
+apps/api      FastAPI API, SQLAlchemy models, services, repositories, source adapters, Celery task definitions
+apps/web      Next.js app-router frontend, Zustand store, API client, Saga UI
+apps/worker   Celery worker package wrapper that reuses apps/api code
+apps/redis    Local Redis helper package
 ```
 
-Core rule:
+Root workspace files:
 
-```text
-Postgres stores truth.
-Redis dispatches work.
-Flower observes Celery.
-```
+- `package.json`: root pnpm command surface.
+- `pnpm-workspace.yaml`: includes `apps/*`.
+- `turbo.json`: defines `dev`, `start`, `build`, `test`, DB tasks.
+- `requirements.txt`: Python dependencies shared by API and worker.
+- `pyproject.toml`: Python project/test config.
+- `.env.example`: expected runtime environment variables.
+- `README.md`: quick start and hosting notes.
+- `arch.md`: high-level architecture.
+- `CODE_GUIDE.md`: this handover.
 
-Important root commands:
+Root commands:
 
 ```bash
+pnpm install
+pnpm run db:init
 pnpm run dev
 pnpm run db:migrate
+pnpm run db:migration -- -m "message"
 pnpm run queue:inspect
 pnpm run queue:ui
-pnpm run worker:dev
-pnpm run build --force
+pnpm run queue:enqueue-pending
 pnpm run test --force
+pnpm run build --force
 ```
 
-## 1. App Boot Flow
+## 3. Runtime Architecture
 
-### User/Operator Action
-
-```bash
-pnpm run dev
+```text
+Browser
+  -> Next.js web app
+  -> FastAPI API
+  -> Postgres stores durable state
+  -> Redis dispatches ingestion work
+  -> Celery worker processes ingestion jobs
+  -> Postgres stores sources, documents, chunks, chats, jobs
 ```
 
-### What Starts
+Important rule:
 
-Root file:
+```text
+Postgres is the source of truth.
+Redis is only the queue/broker.
+Flower is only an operator UI for Celery.
+```
 
-- `package.json`
-  - `dev`: `turbo dev`
+Production should run these as separate services:
 
-Turbo sees packages from:
+- Web: Next.js.
+- API: FastAPI/Uvicorn.
+- Worker: Celery.
+- Redis: queue broker/result backend.
+- Postgres: app data plus pgvector.
+- Flower: optional internal dashboard only.
 
-- `pnpm-workspace.yaml`
-  - `apps/*`
+## 4. Configuration
 
-Package dev scripts:
+Main settings file:
 
-- `apps/web/package.json`
-  - `dev`: cleans `.next`, starts Next on `127.0.0.1:3000`
-- `apps/api/package.json`
-  - `dev`: runs setup, starts Uvicorn on `127.0.0.1:8000`
-- `apps/worker/package.json`
-  - `dev`: waits for Redis, enqueues pending DB jobs, starts Celery worker
-- `apps/redis/package.json`
-  - `dev`: starts/reuses local Redis
+- `apps/api/app/config/settings.py`
+  - `ROOT_DIR`
+  - `ENV_FILE`
+  - `Settings`
+  - `get_settings()`
+  - `settings`
 
-### Important Code
+Settings read from the repo-root `.env`.
 
-API creation:
+Important env vars:
+
+- `API_PREFIX=/api`
+- `DATABASE_URL`
+- `REDIS_URL`
+- `INGESTION_QUEUE_NAME`
+- `CORS_ORIGINS`
+- `JWT_SECRET_KEY`
+- `ACCESS_TOKEN_EXPIRE_MINUTES`
+- `REFRESH_TOKEN_EXPIRE_DAYS`
+- `LLM_PROVIDER`
+- `LLM_MODEL`
+- `EMBEDDING_PROVIDER`
+- `EMBEDDING_MODEL`
+- `EMBEDDING_DIMENSIONS`
+- `AICREDITS_BASE_URL`
+- `AICREDITS_API_KEY`
+- `FLOWER_PORT`
+- `FLOWER_UNAUTHENTICATED_API`
+
+Current embedding defaults:
+
+```text
+EMBEDDING_MODEL=baai/bge-en-icl
+EMBEDDING_DIMENSIONS=4096
+```
+
+Review note: pgvector `ivfflat` does not support vectors above 2000 dimensions,
+so the current 4096-dimension setup uses exact cosine ordering, not an ANN
+index. This is one of the biggest scale bottlenecks.
+
+## 5. Backend Application Boot
+
+Entry point:
 
 - `apps/api/app/main.py`
   - `create_app()`
-  - adds CORS
-  - adds request logging
-  - registers exception handlers
-  - includes `api_router`
+  - creates FastAPI app.
+  - adds CORS from `settings.cors_origin_list`.
+  - adds request logging middleware.
+  - registers exception handlers.
+  - includes `api_router` under `settings.api_prefix`.
+  - exports `app = create_app()`.
 
-Settings:
+Router composition:
 
-- `apps/api/app/config/settings.py`
-  - `Settings`
-  - `get_settings()`
-  - reads root `.env`
-  - defines `api_prefix`, `database_url`, `redis_url`, model config, CORS
+- `apps/api/app/api/router.py`
+  - includes `health`, `auth`, `providers`, `sources`, `jobs`, `documents`,
+    `retrieval`, `chat`.
 
-Redis dev helper:
+Database session:
 
-- `apps/api/scripts/redis_dev.py`
-  - starts local `redis-server` if needed
-  - if Redis already exists, keeps the dev process alive
+- `apps/api/app/db/session.py`
+  - creates async SQLAlchemy engine with `create_async_engine`.
+  - creates `AsyncSessionLocal`.
+- `apps/api/app/db/deps.py`
+  - `get_db()` FastAPI dependency.
 
-Celery worker wrapper:
+Error response shape:
 
-- `apps/api/scripts/wait_for_redis.py`
-  - waits for Redis
-- `apps/api/scripts/enqueue_queued_jobs.py`
-  - re-enqueues DB jobs with `status=queued`
-- `apps/api/scripts/run_celery_worker.py`
-  - starts Celery worker
+- `apps/api/app/core/exceptions.py`
+  - `AppError`, `AuthError`, `NotFoundError`, `ProviderError`,
+    `ValidationError`.
+- `apps/api/app/core/exception_handlers.py`
+  - converts `AppError` into:
 
-### Bottlenecks / Risks
-
-- All Python packages share one `.venv`.
-  - Mitigation already exists: `apps/api/scripts/setup_env.py` uses a file lock.
-- `pnpm run dev` starts multiple persistent processes. A failure in one process
-  can stop the whole Turbo dev run.
-- Redis is required for ingestion jobs. If Redis is down, API job creation can
-  mark jobs failed during dispatch.
-
-## 2. Signup/Login Flow
-
-### User Action
-
-User opens:
-
-```text
-/auth
+```json
+{
+  "error": {
+    "code": "validation_error",
+    "message": "..."
+  }
+}
 ```
 
-Then signs up or logs in.
+Frontend error parsing expects this shape in:
 
-### Frontend Path
+- `apps/web/src/lib/api.js`
+  - `request()`
 
-Page:
+## 6. Frontend Application Boot
 
-- `apps/web/app/auth/page.jsx`
-  - `AuthPage()`
-  - `submit(event)`
+Entry files:
 
-State:
+- `apps/web/app/layout.js`
+  - imports global CSS.
+  - mounts `Toaster`.
+  - sets metadata.
+- `apps/web/app/page.js`
+  - redirects `/` to `/app/library`.
+- `apps/web/app/app/layout.jsx`
+  - wraps protected app routes in `Workspace`.
+
+Protected shell:
+
+- `apps/web/src/components/Workspace.jsx`
+  - checks `token` in Zustand.
+  - redirects to `/auth` when missing.
+  - calls `refreshWorkspace()` when token exists.
+  - renders the fixed `Sidebar` plus main route content.
+
+Global frontend state:
 
 - `apps/web/src/store/useSagaStore.js`
-  - `signup({ name, email, password })`
-  - `login({ email, password })`
-  - stores `token` and `user`
-  - calls `refreshWorkspace()`
+  - Zustand store.
+  - persisted auth state key: `saga.auth`.
+  - persists only `token` and `user`.
+  - keeps non-persisted runtime state for documents, jobs, source types,
+    sessions, active session, messages, loading, error.
 
 API client:
 
 - `apps/web/src/lib/api.js`
-  - `api.signup(body)`
-  - `api.login(body)`
+  - `API_BASE = NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:8000/api"`
   - `request(path, options)`
+  - attaches `Authorization: Bearer <token>` for protected calls.
+  - handles JSON and multipart `FormData`.
 
-Persisted state:
+Review note: access tokens are stored in browser persisted state. This is
+simple, but an httpOnly cookie approach would be more secure for production.
 
-- `useSagaStore` uses Zustand `persist`
-- persisted key: `saga.auth`
-- persisted fields: `token`, `user`
+## 7. Authentication Flow
 
-### Backend Path
+User flow:
 
-Routes:
+```text
+User opens /auth
+User signs up or logs in
+Frontend stores token and user
+Frontend refreshes workspace data
+Frontend redirects to /app/library
+```
+
+Frontend files:
+
+- `apps/web/app/auth/page.jsx`
+  - `AuthPage()`
+  - local `mode` state: login/signup.
+  - local `form` state.
+  - `submit(event)` calls `signup()` or `login()` from Zustand.
+- `apps/web/src/store/useSagaStore.js`
+  - `signup({ name, email, password })`
+  - `login({ email, password })`
+  - `logout()`
+  - `refreshWorkspace()`
+- `apps/web/src/lib/api.js`
+  - `api.signup(body)` -> `POST /auth/signup`
+  - `api.login(body)` -> `POST /auth/login`
+
+Backend files:
 
 - `apps/api/app/api/auth.py`
-  - `signup(payload, db)`
-  - `login(payload, db)`
-
-Service:
-
+  - `POST /api/auth/signup`
+  - `POST /api/auth/login`
 - `apps/api/app/features/auth/service.py`
   - `AuthService.signup(email, password, name)`
   - `AuthService.login(email, password)`
   - `AuthService._token_pair(user_id, email, name)`
-
-Repository:
-
-- `apps/api/app/repositories/user_repository.py`
-  - `get_by_email(email)`
-  - `create(email, hashed_password, name)`
-
-Security:
-
 - `apps/api/app/core/security.py`
   - `hash_password(password)`
-  - `verify_password(password, hashed)`
-  - `create_access_token(...)`
-  - `create_refresh_token(...)`
+  - `verify_password(password, hashed_password)`
+  - `create_access_token(subject)`
+  - `create_refresh_token(subject)`
+  - `decode_token(token, expected_type="access")`
+- `apps/api/app/repositories/user_repository.py`
+  - `get_by_email(email)`
+  - `get_by_id(user_id)`
+  - `create(email, hashed_password, name)`
+- `apps/api/app/features/auth/dependencies.py`
+  - `get_current_user()`
 
-Schemas:
-
-- `apps/api/app/features/auth/schemas.py`
-  - `SignupRequest`
-  - `LoginRequest`
-  - `TokenPair`
-  - `UserResponse`
-
-Tables:
+Database tables:
 
 - `users`
 
-### Important Code Shape
+Auth code path:
 
 ```text
 AuthPage.submit
 -> useSagaStore.signup/login
 -> api.signup/login
--> POST /api/auth/signup or /api/auth/login
+-> POST /api/auth/signup or POST /api/auth/login
 -> AuthService
 -> UserRepository
 -> security helpers
--> token pair
--> Zustand persists token/user
+-> TokenPair
+-> Zustand persists access token and user
 ```
 
-### Bottlenecks / Risks
+Review notes:
 
-- Token is stored client-side in persisted Zustand state. Simple and fine for
-  now, but for stricter security consider httpOnly cookies.
-- `JWT_SECRET_KEY=change-me` must be changed outside local dev.
-- No email verification/reset password flow yet.
+- Refresh tokens are generated but there is no refresh endpoint in the current
+  API client/route set.
+- Access token expiry is finite, but the frontend does not currently have a
+  refresh/re-auth flow beyond logging out or failing requests.
+- Local dev defaults use placeholder JWT secrets; production must replace them.
 
-## 3. Protected App Load Flow
+## 8. Workspace Refresh Flow
 
-### User Action
-
-User opens any `/app/*` route, for example:
+User flow:
 
 ```text
-/app/library
-/app/sources
-/app/jobs
-/app/chat
+User enters any /app route
+Workspace validates token exists
+Workspace fetches current library, jobs, source catalog, and chat sessions
+Sidebar and route content render from the Zustand store
 ```
 
-### Frontend Path
-
-Layout:
-
-- `apps/web/app/app/layout.jsx`
-  - `AppLayout({ children })`
-
-Auth gate:
+Frontend files:
 
 - `apps/web/src/components/Workspace.jsx`
-  - checks `token`
-  - redirects to `/auth` if missing
-  - calls `refreshWorkspace()` if token exists
-
-State:
-
+  - `useEffect()` calls `refreshWorkspace()`.
 - `apps/web/src/store/useSagaStore.js`
   - `refreshWorkspace()`
-
-API client calls:
-
-- `api.documents(token)`
-- `api.jobs(token)`
-- `api.sourceTypes(token)`
-- `api.chatSessions(token)`
-
-Shell:
-
+    - `api.documents(token)`
+    - `api.jobs(token)`
+    - `api.sourceTypes(token)`
+    - `api.chatSessions(token)`
 - `apps/web/src/components/Sidebar.jsx`
-  - app navigation
-  - active jobs count
-  - chat session list
-  - logout
+  - reads `jobs`, `sessions`, `activeSessionId`, `user`.
+  - shows active job count.
+  - opens chat sessions.
+  - deletes chats.
+  - signs out.
 
-### Backend Routes Used
+Backend endpoints used:
 
 - `GET /api/documents`
 - `GET /api/jobs`
 - `GET /api/sources/types`
 - `GET /api/chat/sessions`
 
-### Important Code Shape
+Review notes:
+
+- `refreshWorkspace()` uses `Promise.all`; a single failing endpoint fails the
+  whole refresh.
+- There is no `/api/auth/me` call. The stored user is trusted until requests
+  fail.
+
+## 9. Source Catalog Flow
+
+User flow:
 
 ```text
-Workspace
--> if no token: router.replace("/auth")
--> if token: refreshWorkspace()
--> Promise.all(documents, jobs, sourceTypes, sessions)
--> render Sidebar + page
+User opens /app/sources
+Frontend fetches source types
+Active source cards can submit
+Coming-soon source cards are visible but disabled
 ```
 
-### Bottlenecks / Risks
-
-- `refreshWorkspace()` loads four resources together on app entry.
-- If one API call fails, the whole refresh currently fails.
-- For larger data, consider paginated documents/jobs/sessions.
-
-## 4. Source Catalog Flow
-
-### User Action
-
-User opens:
-
-```text
-/app/sources
-```
-
-### Frontend Path
-
-Page:
+Frontend files:
 
 - `apps/web/app/app/sources/page.jsx`
   - `SourcesPage()`
-
-Store:
-
-- `useSagaStore.refreshWorkspace()`
-  - loads `sourceTypes`
-
-API:
-
-- `apps/web/src/lib/api.js`
-  - `api.sourceTypes(token)`
-
-Source display helpers:
-
+  - calls `refreshWorkspace()`.
+  - renders URL form, upload buttons, source catalog, recent jobs.
 - `apps/web/src/lib/sources.js`
   - `SOURCE_STYLE`
   - `styleForSource(id)`
   - `detectUrlSource(url)`
+- `apps/web/src/components/TypeTag.jsx`
+  - renders source type labels.
 
-### Backend Path
-
-Route:
+Backend files:
 
 - `apps/api/app/api/sources.py`
-  - `source_types(...)`
-
-Catalog:
-
+  - `GET /api/sources/types`
 - `apps/api/app/features/sources/catalog.py`
   - `SourceTypeInfo`
   - `SOURCE_CATALOG`
 
-Active sources:
+Catalog contract:
 
 ```text
-youtube
-github
-pdf
-local_file
+id: source type id
+label: display label
+kind: "url" or "file"
+active: whether ingestion is enabled
+description: short description
+accept: file accept string for upload sources
+coming_soon: true for disabled types
 ```
 
-Coming soon:
+Review note: frontend also hardcodes some source detection and styling in
+`apps/web/src/lib/sources.js`. If backend catalog grows, the frontend may drift
+unless the catalog becomes the single source of truth for labels, icons, and
+supported kinds.
+
+## 10. URL Ingestion Flow: YouTube And GitHub
+
+User flow:
 
 ```text
-website
-notion
-google_docs
-audio
+User opens /app/sources
+User pastes YouTube or GitHub repository URL
+Frontend detects the type
+Frontend creates an ingestion job
+API persists queued job in Postgres
+API enqueues Celery task in Redis
+Worker processes source into document chunks
+Jobs page polls status
+Library page shows completed document
 ```
 
-### Important Code Shape
-
-```text
-SourcesPage
--> sourceTypes from Zustand
--> GET /api/sources/types
--> SOURCE_CATALOG
--> frontend renders active/disabled cards
-```
-
-### Bottlenecks / Risks
-
-- Source availability is hard-coded in backend catalog.
-- Frontend must respect `active=false`; backend still validates supported source
-  types independently.
-
-## 5. URL Ingestion Flow: YouTube/GitHub
-
-### User Action
-
-On `/app/sources`, user submits a URL.
-
-Supported now:
-
-```text
-YouTube video URL
-Public GitHub repository URL
-```
-
-### Frontend Path
-
-Page:
+Frontend files:
 
 - `apps/web/app/app/sources/page.jsx`
+  - `detected = detectUrlSource(url)`
   - `submitUrl(event)`
-  - calls `detectUrlSource(url)`
   - calls `enqueueUrl(url, detected)`
-
-Store:
-
 - `apps/web/src/store/useSagaStore.js`
   - `enqueueUrl(url, sourceType)`
-
-API client:
-
 - `apps/web/src/lib/api.js`
-  - `api.ingestUrl(token, { url, source_type })`
+  - `api.ingestUrl(token, body)` -> `POST /sources/url`
 
-Request:
-
-```http
-POST /api/sources/url
-Authorization: Bearer <token>
-Content-Type: application/json
-
-{
-  "url": "...",
-  "source_type": "youtube" | "github"
-}
-```
-
-### Backend API Path
-
-Route:
+Backend route:
 
 - `apps/api/app/api/sources.py`
   - `ingest_url(payload, user, db)`
+  - validates optional `source_type`.
+  - calls `DocumentService.create_url_job(...)`.
+  - calls `dispatch_ingestion_job(...)`.
 
-Service:
+Backend service:
 
 - `apps/api/app/services/document_service.py`
-  - `DocumentService.create_url_job(user, url, source_type)`
+  - `create_url_job(user, url, source_type=None)`
   - `_detect_url_source_type(url)`
-
-Dispatch:
-
-- `apps/api/app/services/job_dispatcher.py`
-  - `dispatch_ingestion_job(db, user.id, job.id)`
-
-Queue:
-
-- `apps/api/app/queue/ingestion.py`
-  - `enqueue_ingestion_job(job_id)`
-  - calls `process_ingestion_job.delay(job_id)`
-
-Tables:
-
-- creates row in `ingestion_jobs`
-
-### Worker Path
-
-Celery app:
-
-- `apps/api/app/workers/celery_app.py`
-  - `celery_app`
-
-Task:
-
-- `apps/api/app/workers/ingestion_worker.py`
-  - `process_ingestion_job(job_id)`
-  - `_process_ingestion_job(job_id)`
-
-Processing service:
-
-- `apps/api/app/services/document_service.py`
   - `process_job(job_id)`
   - `_source_for_job(job)`
 
-Source adapters:
+Queue dispatch:
 
-- YouTube:
-  - `apps/api/app/features/sources/youtube/source.py`
-    - `YouTubeSource.load(identifier)`
-    - `extract_text(raw)`
-    - `metadata(raw)`
-  - `apps/api/app/features/sources/youtube/transcript_loader.py`
-    - `YouTubeTranscriptLoader.load(url)`
-- GitHub:
-  - `apps/api/app/features/sources/github/source.py`
-    - `parse_github_repo_url(url)`
-    - `should_ingest_path(path)`
-    - `GitHubSource.load(identifier)`
-    - `extract_text(raw)`
-    - `metadata(raw)`
+- `apps/api/app/services/job_dispatcher.py`
+  - `dispatch_ingestion_job(db, user_id, job_id)`
+  - loads the job scoped by user.
+  - calls `enqueue_ingestion_job(job.id)`.
+  - if enqueue fails, marks job failed with `Queue unavailable: ...`.
+- `apps/api/app/queue/ingestion.py`
+  - `enqueue_ingestion_job(job_id)`
+  - calls Celery `process_ingestion_job.delay(job_id)`.
 
-Chunking:
+Worker:
 
-- `apps/api/app/features/chunking/chunker.py`
-  - `TokenChunker.split(text)`
+- `apps/api/app/workers/celery_app.py`
+  - creates `celery_app`.
+  - uses `settings.redis_url`.
+  - includes `app.workers.ingestion_worker`.
+  - sets default queue from `settings.ingestion_queue_name`.
+- `apps/api/app/workers/ingestion_worker.py`
+  - Celery task `ingestion.process_job`.
+  - `process_ingestion_job(job_id)`
+  - `_process_ingestion_job(job_id)`
+  - creates DB session and calls `DocumentService.process_job(...)`.
 
-Embedding:
+YouTube source adapter:
 
-- `apps/api/app/features/embeddings/factory.py`
-  - `get_embedding_provider()`
-- `apps/api/app/features/embeddings/aicredits_provider.py`
-  - `AICreditsEmbeddingProvider.embed(texts)`
-  - `_validate_dimensions(embeddings)`
+- `apps/api/app/features/sources/youtube/source.py`
+  - `YouTubeSource.load(identifier)`
+  - `extract_text(raw)`
+  - `metadata(raw)`
+- `apps/api/app/features/sources/youtube/transcript_loader.py`
+  - loads transcript through LangChain/community YouTube loader boundary.
 
-Persistence:
+GitHub source adapter:
 
-- `apps/api/app/repositories/document_repository.py`
-  - `create_source(...)`
-  - `set_source_status(...)`
-  - `create_document(...)`
-  - `update_chunk_count(...)`
-- `apps/api/app/repositories/chunk_repository.py`
-  - `bulk_create(document_id, chunks)`
-- `apps/api/app/repositories/job_repository.py`
-  - `mark_running(...)`
-  - `update_progress(...)`
-  - `mark_completed(...)`
-  - `mark_failed(...)`
+- `apps/api/app/features/sources/github/source.py`
+  - `parse_github_repo_url(url)`
+  - `should_ingest_path(path)`
+  - `GitHubSource.load(identifier)`
+  - `extract_text(raw)`
+  - `metadata(raw)`
 
-Tables:
+GitHub behavior:
+
+- Only public `github.com/<owner>/<repo>` repository URLs.
+- Calls GitHub REST API for repo metadata.
+- Reads default branch.
+- Reads recursive tree.
+- Selects README, root `.md/.markdown/.txt/.rst`, and common docs folders.
+- Skips `.github`.
+- Caps files with `MAX_FILES = 30`.
+- Caps content with `MAX_BYTES_PER_FILE = 120_000`.
+- Stores metadata such as owner, repo, branch, file paths, source URL.
+
+Database tables touched:
 
 - `ingestion_jobs`
 - `sources`
 - `documents`
 - `chunks`
 
-### Full URL Flow
+Review notes:
+
+- GitHub has no token support, so public API rate limits can bite.
+- GitHub ingestion concatenates selected files into one document. This is
+  simple, but citations only know a list of file paths, not the exact path per
+  chunk.
+- The API still has a legacy synchronous `POST /api/sources/youtube` endpoint
+  using `DocumentService.ingest_youtube(...)`. The frontend does not use it.
+  Review whether to remove it or keep it as a debugging/internal route.
+
+## 11. File Ingestion Flow: PDF, TXT, MD
+
+User flow:
 
 ```text
-SourcesPage.submitUrl
--> useSagaStore.enqueueUrl
--> api.ingestUrl
--> POST /api/sources/url
--> DocumentService.create_url_job
--> ingestion_jobs row status=queued
--> dispatch_ingestion_job
--> enqueue_ingestion_job
--> Celery task ingestion.process_job
--> DocumentService.process_job
--> YouTubeSource or GitHubSource
--> TokenChunker.split
--> AICreditsEmbeddingProvider.embed
--> ChunkRepository.bulk_create
--> job status=completed/failed
+User opens /app/sources
+User clicks PDF or Text/Markdown upload
+Frontend sends multipart file
+API writes upload to local disk
+API creates queued ingestion job
+API enqueues Celery task
+Worker reads local file path
+Worker extracts text, chunks, embeds, stores document
 ```
 
-### Bottlenecks / Risks
-
-YouTube:
-
-- transcript may be unavailable
-- YouTube may rate-limit
-- current code depends on the transcript loader boundary
-
-GitHub:
-
-- public repos only
-- no GitHub token, so API rate limits can hit
-- file downloads are sequential
-- repo text is concatenated before chunking
-
-Shared ingestion:
-
-- embeddings are sent in one request
-- all chunks are inserted in one bulk operation
-- no automatic retry/backoff yet
-- local uploaded/source files are not in durable object storage
-
-## 6. File Ingestion Flow: PDF/Text/Markdown
-
-### User Action
-
-On `/app/sources`, user uploads:
-
-```text
-.pdf
-.txt
-.md
-.markdown
-```
-
-### Frontend Path
-
-Page:
+Frontend files:
 
 - `apps/web/app/app/sources/page.jsx`
-  - `submitFile(file)`
-
-Store:
-
+  - hidden file input with `accept=".pdf,.txt,.md,.markdown"`.
+  - `submitFile(file)`.
 - `apps/web/src/store/useSagaStore.js`
-  - `enqueueFile(file)`
-
-API client:
-
+  - `enqueueFile(file)`.
 - `apps/web/src/lib/api.js`
   - `api.ingestFile(token, file)`
-  - creates `FormData`
+  - creates `FormData` with `file`.
+  - calls `POST /sources/file`.
 
-Request:
-
-```http
-POST /api/sources/file
-Authorization: Bearer <token>
-Content-Type: multipart/form-data
-
-file=<upload>
-```
-
-### Backend API Path
-
-Route:
+Backend route:
 
 - `apps/api/app/api/sources.py`
   - `ingest_file(file, source_type, user, db)`
+  - reads entire upload with `await file.read()`.
+  - calls `DocumentService.create_file_job(...)`.
+  - calls `dispatch_ingestion_job(...)`.
 
-Service:
+Backend service:
 
 - `apps/api/app/services/document_service.py`
+  - `UPLOAD_DIR = ROOT_DIR / "apps" / "api" / "uploads"`
   - `create_file_job(user, filename, content)`
   - `_detect_file_source_type(filename)`
+  - `_source_for_job(job)`
+  - `process_job(job_id)`
 
-Upload storage:
-
-- writes file bytes to:
-
-```text
-apps/api/uploads/<uuid>.<ext>
-```
-
-Job metadata:
-
-```json
-{
-  "stored_path": "...",
-  "filename": "original-name.pdf"
-}
-```
-
-Dispatch:
-
-- `apps/api/app/services/job_dispatcher.py`
-  - `dispatch_ingestion_job(...)`
-
-### Worker Source Adapters
-
-PDF:
+PDF adapter:
 
 - `apps/api/app/features/sources/pdf/source.py`
   - `PdfSource.load(identifier)`
-  - uses `pypdf.PdfReader`
-  - extracts page text
+  - uses `pypdf.PdfReader`.
+  - prefixes extracted text with `[page N]`.
+  - stores `filename` and `page_count` metadata.
 
-Text/Markdown:
+Local file adapter:
 
 - `apps/api/app/features/sources/local_file/source.py`
   - `LocalFileSource.load(identifier)`
-  - reads UTF-8 text
+  - reads text using UTF-8 with `errors="ignore"`.
+  - supports `.txt`, `.md`, `.markdown`.
+  - stores filename and extension metadata.
 
-Then same chunk/embed/persist path as URL ingestion.
+Review notes:
 
-### Full File Flow
+- Uploads are read fully into memory in the API.
+- Uploads are written to local disk and the worker reads that local path.
+  This works when API and worker share a filesystem. For production with
+  separate containers/services, use shared object storage, a shared volume, or
+  store upload bytes/text somewhere durable before enqueueing.
+- Uploaded files are not cleaned up after successful or failed ingestion.
+- There is no file size limit or malware scanning.
+- PDF extraction quality depends on embedded text; scanned PDFs need OCR.
 
-```text
-SourcesPage.submitFile
--> useSagaStore.enqueueFile
--> api.ingestFile
--> POST /api/sources/file
--> DocumentService.create_file_job
--> file saved to apps/api/uploads
--> ingestion_jobs row status=queued
--> Celery task
--> PdfSource or LocalFileSource
--> TokenChunker
--> EmbeddingProvider
--> chunks persisted
--> job completed/failed
-```
+## 12. Ingestion Worker Internals
 
-### Bottlenecks / Risks
+Primary function:
 
-- API reads entire uploaded file into memory: `content = await file.read()`.
-- Files are stored on local disk; this is not safe for multi-instance hosting.
-- Large PDFs can be slow to parse.
-- PDF page/chunk citation metadata is basic.
-- No file size/page count limits yet.
+- `apps/api/app/services/document_service.py`
+  - `DocumentService.process_job(job_id)`
 
-## 7. Jobs Page Flow
-
-### User Action
-
-User opens:
+Processing sequence:
 
 ```text
-/app/jobs
+load job
+if job missing or not queued/failed: return
+mark job running, progress 10, step "Loading source"
+choose adapter from job.source_type
+create Source row
+set Source status processing
+update job progress 25, step "Extracting text"
+adapter.load(identifier)
+adapter.extract_text(raw)
+adapter.metadata(raw)
+reject empty text
+update job progress 45, step "Chunking"
+create Document row
+split text into token chunks
+reject zero chunks
+update job progress 65, step "Embedding chunks"
+call embedding provider for all chunk texts
+bulk insert Chunk rows
+update Document.chunk_count
+set Source status done
+mark job completed
+commit
+on any exception: rollback, mark Source failed if present, mark job failed
 ```
 
-User can:
+Chunking:
 
-- view jobs
-- filter by status
-- retry failed/cancelled jobs
-- cancel queued jobs
-- clear completed jobs
+- `apps/api/app/features/chunking/chunker.py`
+  - `TokenChunker(chunk_size=500, overlap=100)`
+  - `split(text)`
+  - uses `tiktoken` `cl100k_base` when available.
+  - falls back to word-count-like tokens if tiktoken fails.
+  - chunk metadata includes `token_start` and `token_end`.
 
-### Frontend Path
+Embedding:
 
-Page:
+- `apps/api/app/features/embeddings/base.py`
+  - `EmbeddingProvider`
+- `apps/api/app/features/embeddings/factory.py`
+  - `get_embedding_provider()`
+- `apps/api/app/features/embeddings/aicredits_provider.py`
+  - `AICreditsEmbeddingProvider.embed(texts)`
+  - calls `${AICREDITS_BASE_URL}/embeddings`.
+  - validates returned vector length equals `settings.embedding_dimensions`.
+
+Storage:
+
+- `apps/api/app/repositories/chunk_repository.py`
+  - `bulk_create(document_id, chunks)`
+- `apps/api/app/repositories/document_repository.py`
+  - `create_source(...)`
+  - `set_source_status(...)`
+  - `create_document(...)`
+  - `update_chunk_count(document)`
+- `apps/api/app/repositories/job_repository.py`
+  - `mark_running(...)`
+  - `update_progress(...)`
+  - `mark_completed(...)`
+  - `mark_failed(...)`
+
+Review notes:
+
+- All chunk embeddings are sent in one provider request. Large documents can
+  exceed provider payload or rate limits. Add batching and retry/backoff.
+- No Celery retry policy is used (`max_retries=0`).
+- A worker crash can leave jobs stuck in `running`; there is no stale-running
+  recovery command.
+- Progress values are coarse and not based on actual chunk count.
+- The source row is created only when the worker starts. Before that, the job
+  exists without `source_id`.
+
+## 13. Jobs Page Flow
+
+User flow:
+
+```text
+User opens /app/jobs
+Frontend polls jobs every 2.5 seconds
+User can filter all/active/completed/failed
+User can retry failed jobs
+User can cancel queued jobs
+User can clear completed jobs
+```
+
+Frontend files:
 
 - `apps/web/app/app/jobs/page.jsx`
   - `JobsPage()`
-  - `action(fn, ok)`
-  - polls every 2.5 seconds:
-
-```js
-setInterval(() => refreshJobs().catch(() => {}), 2500)
-```
-
-Store:
-
+  - `refreshJobs()`
+  - tab state: all/active/completed/failed.
+  - action wrapper for toast handling.
 - `apps/web/src/store/useSagaStore.js`
   - `refreshJobs()`
   - `retryJob(id)`
   - `cancelJob(id)`
   - `clearCompleted()`
-
-API client:
-
 - `apps/web/src/lib/api.js`
   - `api.jobs(token)`
   - `api.retryJob(token, id)`
   - `api.cancelJob(token, id)`
   - `api.clearCompleted(token)`
 
-### Backend Path
-
-Routes:
+Backend files:
 
 - `apps/api/app/api/jobs.py`
-  - `list_jobs(...)`
-  - `get_job(...)`
-  - `retry_job(...)`
-  - `cancel_job(...)`
-  - `clear_completed(...)`
-
-Repository:
-
+  - `GET /api/jobs`
+  - `GET /api/jobs/{job_id}`
+  - `POST /api/jobs/{job_id}/retry`
+  - `DELETE /api/jobs/{job_id}`
+  - `DELETE /api/jobs/completed`
 - `apps/api/app/repositories/job_repository.py`
   - `list_for_user(user_id)`
   - `get_for_user(job_id, user_id)`
@@ -747,596 +721,662 @@ Repository:
   - `delete_queued(job)`
   - `clear_completed(user_id)`
 
-Retry dispatch:
-
-- `apps/api/app/services/job_dispatcher.py`
-  - `dispatch_ingestion_job(...)`
-
-Serializer:
-
-- `apps/api/app/services/document_service.py`
-  - `serialize_job(job)`
-
-Table:
-
-- `ingestion_jobs`
-
-### Full Jobs Flow
+Job statuses:
 
 ```text
-JobsPage
--> refreshJobs every 2.5s
--> GET /api/jobs
--> JobRepository.list_for_user
--> serialize_job
--> UI renders current status/progress
+queued
+running
+completed
+failed
+cancelled
 ```
 
-Retry:
+Current transitions:
 
 ```text
-JobsPage retry
--> POST /api/jobs/{id}/retry
--> JobRepository.reset
--> dispatch_ingestion_job
--> Celery task
+queued -> running -> completed
+queued -> running -> failed
+failed -> queued through retry
+cancelled -> queued through retry, although current cancel deletes queued jobs
 ```
 
-Cancel:
+Review notes:
+
+- The model includes `cancelled`, and retry accepts cancelled jobs, but
+  `DELETE /jobs/{job_id}` currently deletes queued jobs instead of marking them
+  cancelled. This makes cancelled retry mostly theoretical.
+- Polling every 2.5 seconds is simple but can become chatty. Consider SSE,
+  WebSockets, or longer interval/backoff later.
+
+## 14. Library Flow
+
+User flow:
 
 ```text
-JobsPage cancel
--> DELETE /api/jobs/{id}
--> only allowed if status=queued
--> JobRepository.delete_queued
+User opens /app/library
+Frontend fetches documents
+User searches client-side
+User toggles table/grid
+User deletes a document
+Deleting a document cascades chunks through DB relationships
 ```
 
-### Bottlenecks / Risks
-
-- Polling every 2.5 seconds is fine locally but can add API load with many users.
-- Running jobs cannot currently be cancelled once worker starts them.
-- If worker dies mid-job, job can remain `running`.
-- `clear_completed` deletes job rows; it does not delete documents.
-
-## 8. Library Flow
-
-### User Action
-
-User opens:
-
-```text
-/app/library
-```
-
-User can:
-
-- see ingested documents
-- search locally
-- delete a document
-
-### Frontend Path
-
-Page:
+Frontend files:
 
 - `apps/web/app/app/library/page.jsx`
   - `LibraryPage()`
+  - local `query`
+  - local `view`
   - `remove(id)`
-
-Store:
-
 - `apps/web/src/store/useSagaStore.js`
   - `refreshDocuments()`
   - `deleteDocument(id)`
-
-API client:
-
 - `apps/web/src/lib/api.js`
   - `api.documents(token)`
   - `api.deleteDocument(token, id)`
 
-Display:
-
-- `apps/web/src/components/TypeTag.jsx`
-- `apps/web/src/lib/format.js`
-
-### Backend Path
-
-Routes:
+Backend files:
 
 - `apps/api/app/api/documents.py`
-  - list documents
-  - delete document
-
-Service:
-
+  - `GET /api/documents`
+  - `DELETE /api/documents/{document_id}`
 - `apps/api/app/services/document_service.py`
   - `list_documents(user_id)`
   - `delete_document(user_id, document_id)`
   - `serialize_document(document)`
-
-Repository:
-
 - `apps/api/app/repositories/document_repository.py`
   - `list_for_user(user_id)`
   - `delete_for_user(document_id, user_id)`
 
-Tables:
+Database tables:
 
 - `documents`
 - `sources`
 - `chunks`
 
-### Full Library Flow
+Review notes:
+
+- Deleting a document does not delete the `Source` row because the FK direction
+  is `documents.source_id -> sources.id`. The document deletion cascades chunks,
+  but source cleanup should be reviewed.
+- Search is client-side only across currently loaded documents.
+- There is no document detail page or chunk preview endpoint.
+
+## 15. Chat Flow
+
+User flow:
 
 ```text
-LibraryPage
--> refreshDocuments
--> GET /api/documents
--> DocumentRepository.list_for_user
--> serialize_document
--> UI renders title/source/status/chunks
+User opens /app/chat
+Frontend loads chat sessions and documents
+User asks a question
+Frontend adds optimistic user message
+Backend retrieves similar chunks
+Backend builds prompt and calls LLM
+Backend stores user and assistant messages
+Backend returns answer plus citations
+Frontend appends assistant message
+Frontend refreshes sessions
+User clicks citation badge
+Frontend opens citation drawer with snippet/source metadata
 ```
 
-Delete:
-
-```text
-LibraryPage.remove
--> DELETE /api/documents/{document_id}
--> DocumentService.delete_document
--> DocumentRepository.delete_for_user
--> DB cascade deletes chunks
-```
-
-### Bottlenecks / Risks
-
-- Document list is not paginated.
-- Search is client-side only.
-- Deleting a document does not remove uploaded source files from local disk.
-
-## 9. Chat Session List Flow
-
-### User Action
-
-User opens:
-
-```text
-/app/chat
-```
-
-User sees conversations and can select/delete them.
-
-### Frontend Path
-
-Page:
+Frontend files:
 
 - `apps/web/app/app/chat/page.jsx`
   - `ChatPage()`
-
-Sidebar:
-
-- `apps/web/src/components/Sidebar.jsx`
-  - renders chat sessions in main app sidebar
-
-Store:
-
+  - `send(text)`
+  - `EmptyChat(...)`
+  - `Message(...)`
+  - `CitationDrawer(...)`
+  - `citationLabel(citation, max)`
 - `apps/web/src/store/useSagaStore.js`
   - `loadSessions()`
   - `selectSession(id)`
   - `newChat()`
+  - `ask(message)`
   - `deleteChat(id)`
-
-API client:
-
 - `apps/web/src/lib/api.js`
   - `api.chatSessions(token)`
   - `api.chatMessages(token, id)`
+  - `api.ask(token, body)`
   - `api.deleteChat(token, id)`
 
-### Backend Path
-
-Routes:
+Backend route:
 
 - `apps/api/app/api/chat.py`
-  - `list_sessions(...)`
-  - `list_messages(...)`
-  - `delete_session(...)`
+  - `GET /api/chat/sessions`
+  - `GET /api/chat/sessions/{session_id}/messages`
+  - `DELETE /api/chat/sessions/{session_id}`
+  - `POST /api/chat`
 
-Service:
+Backend service:
 
 - `apps/api/app/features/chat/service.py`
+  - `ChatService.ask(user, message, chat_session_id=None, limit=5)`
   - `list_sessions(user)`
   - `list_messages(user, chat_session_id)`
   - `delete_session(user, chat_session_id)`
-
-Repository:
-
-- `apps/api/app/repositories/chat_repository.py`
-  - `list_sessions(user_id)`
-  - `get_session_for_user(session_id, user_id)`
-  - `list_messages(session_id)`
-  - `delete_session(session)`
-
-Tables:
-
-- `chat_sessions`
-- `messages`
-
-### Bottlenecks / Risks
-
-- Session list is not paginated.
-- Sidebar and chat page both depend on session state in one broad Zustand store.
-
-## 10. Ask Chat Question Flow
-
-### User Action
-
-User types a message in:
-
-```text
-/app/chat
-```
-
-### Frontend Path
-
-Page:
-
-- `apps/web/app/app/chat/page.jsx`
-  - `send(text)`
-  - `Message({ message, onSelectCitation })`
-  - `CitationDrawer({ citation, onClose })`
-  - `citationLabel(citation, max)`
-
-Store:
-
-- `apps/web/src/store/useSagaStore.js`
-  - `ask(message)`
-  - adds optimistic user message
-  - calls API
-  - appends assistant response
-  - reloads sessions
-
-API client:
-
-- `apps/web/src/lib/api.js`
-  - `api.ask(token, body)`
-
-Request:
-
-```http
-POST /api/chat
-
-{
-  "message": "question",
-  "chat_session_id": "optional existing session",
-  "limit": 5
-}
-```
-
-### Backend Path
-
-Route:
-
-- `apps/api/app/api/chat.py`
-  - `chat(payload, user, db)`
-
-Service:
-
-- `apps/api/app/features/chat/service.py`
-  - `ChatService.ask(user, message, chat_session_id, limit)`
   - `_citation_locator(metadata)`
-
-Retrieval:
-
-- `apps/api/app/features/retrieval/service.py`
-  - `RetrievalService.retrieve(user, query, limit)`
-
-Embedding:
-
-- `apps/api/app/features/embeddings/aicredits_provider.py`
-  - `AICreditsEmbeddingProvider.embed([query])`
-
-Vector search:
-
-- `apps/api/app/repositories/chunk_repository.py`
-  - `similarity_search(user_id, query_embedding, limit)`
-
-Prompt:
-
 - `apps/api/app/features/chat/graph.py`
   - `build_rag_messages(question, chunks)`
   - `run_rag_graph(question, chunks, llm_provider)`
 
+Retrieval:
+
+- `apps/api/app/features/retrieval/service.py`
+  - `RetrievalService.retrieve(user, query, limit=5)`
+- `apps/api/app/repositories/chunk_repository.py`
+  - `similarity_search(user_id, query_embedding, limit)`
+- `apps/api/app/features/retrieval/ranking.py`
+  - `distance_to_score(distance)`
+
 LLM:
 
+- `apps/api/app/features/llm/base.py`
+  - `LLMProvider`
 - `apps/api/app/features/llm/factory.py`
   - `get_llm_provider()`
 - `apps/api/app/features/llm/aicredits_provider.py`
   - `AICreditsLLMProvider.complete(messages, **kwargs)`
+  - `stream(...)` exists but is not used by chat route.
 
-Persistence:
-
-- `apps/api/app/repositories/chat_repository.py`
-  - `get_or_create_session(user_id, title)`
-  - `add_message(session_id, role, content, citations)`
-
-Tables:
+Database tables:
 
 - `chat_sessions`
 - `messages`
 - `chunks`
 - `documents`
 
-### Full Chat Flow
+Citation response shape:
 
 ```text
-ChatPage.send
--> useSagaStore.ask
--> optimistic user message
--> POST /api/chat
--> ChatService.ask
--> ChatRepository.get_or_create_session
--> ChatRepository.add_message(user)
--> RetrievalService.retrieve
--> EmbeddingProvider.embed(query)
--> ChunkRepository.similarity_search
--> build_rag_messages
--> LLMProvider.complete
--> ChatRepository.add_message(assistant with citations)
--> response to frontend
--> assistant message appended
--> citations rendered as badges
+chunk_id
+document_id
+document_title
+source_type
+snippet
+locator
+score
+metadata
 ```
 
-### Citation Display Flow
+Review notes:
 
-Backend citation schema:
+- Chat is request/response only; there is no streaming route.
+- The prompt includes raw chunks, but does not include explicit numbered
+  citation instructions beyond returned citations.
+- Assistant citations are always all retrieved chunks, not only chunks actually
+  used by the answer.
+- Session title is the first 80 characters of the first message.
+- Optimistic frontend user message gets a local ID. After ask completes, the
+  frontend appends assistant response but does not replace the optimistic user
+  message with the DB-stored message.
 
-- `apps/api/app/features/chat/schemas.py`
-  - `ChatCitation`
+## 16. Direct Retrieval Flow
 
-Backend citation creation:
+This is a backend utility flow, not currently a main frontend page.
 
-- `apps/api/app/features/chat/service.py`
-  - creates citations with:
-    - chunk ID
-    - document ID
-    - document title
-    - source type
-    - snippet
-    - score
-    - locator
-    - metadata
+Endpoint:
 
-Frontend display:
+- `POST /api/retrieval`
 
-- `apps/web/app/app/chat/page.jsx`
-  - `Message`
-  - citation badge button
-  - `CitationDrawer`
-
-### Bottlenecks / Risks
-
-- Chat is not streaming.
-- Retrieval and LLM happen during one API request.
-- Exact pgvector search can slow down as chunk count grows.
-- Query embedding happens on every question; no cache.
-- LLM provider failures directly fail the chat request.
-
-## 11. Direct Retrieval Flow
-
-### Developer Action
-
-Call retrieval API directly for debugging:
-
-```http
-POST /api/retrieval
-
-{
-  "query": "...",
-  "limit": 5
-}
-```
-
-### Backend Path
-
-Route:
+Backend files:
 
 - `apps/api/app/api/retrieval.py`
   - `retrieve(payload, user, db)`
-
-Service:
-
-- `apps/api/app/features/retrieval/service.py`
-  - `RetrievalService.retrieve(user, query, limit)`
-
-Schemas:
-
 - `apps/api/app/features/retrieval/schemas.py`
   - `RetrievalRequest`
   - `RetrievedChunk`
   - `RetrievalResponse`
-
-Ranking:
-
-- `apps/api/app/features/retrieval/ranking.py`
-  - `distance_to_score(distance)`
-
-Repository:
-
+- `apps/api/app/features/retrieval/service.py`
+  - `RetrievalService.retrieve(...)`
 - `apps/api/app/repositories/chunk_repository.py`
   - `similarity_search(...)`
 
-### Bottlenecks / Risks
+Flow:
 
-- This is the cleanest place to benchmark vector search speed.
-- If retrieval is slow here, chat will also be slow.
-
-## 12. Queue And Flower Flow
-
-### Operator Action
-
-Inspect queue:
-
-```bash
-pnpm run queue:inspect
+```text
+query text
+-> embedding provider
+-> pgvector cosine distance query scoped by document.user_id
+-> score conversion
+-> chunk content and metadata response
 ```
 
-Open Flower:
+Review notes:
 
-```bash
+- Exact vector search will slow down with many chunks.
+- Retrieval has no document filters, recency weighting, reranker, or hybrid
+  keyword/vector search.
+
+## 17. Queue And Operator Flow
+
+User/operator flow:
+
+```text
+pnpm run dev
+or
+pnpm run redis:dev
+pnpm run worker:dev
+pnpm run queue:inspect
 pnpm run queue:ui
 ```
 
-Open:
+Package scripts:
 
-```text
-http://127.0.0.1:5555
-```
-
-### Files
-
-Queue inspect:
-
+- `apps/redis/package.json`
+  - `dev`: `python3 ../api/scripts/redis_dev.py`
+- `apps/worker/package.json`
+  - `dev`: setup, wait for Redis, enqueue queued jobs, run Celery worker.
+  - `start`: same idea with higher default concurrency.
+  - `queue:ui`: starts Flower.
 - `apps/api/package.json`
   - `queue:inspect`
-- `apps/api/scripts/queue_inspect.py`
-
-Flower:
-
-- `package.json`
-  - `queue:ui`
-- `apps/worker/package.json`
-  - `queue:ui`
-- `apps/api/scripts/run_flower.py`
-
-Celery:
-
-- `apps/api/app/workers/celery_app.py`
-- `apps/api/app/workers/ingestion_worker.py`
-
-Redis:
-
-- `apps/api/scripts/redis_dev.py`
-- `apps/redis/package.json`
-
-### Important Redis Keys
-
-Celery uses Kombu/Redis keys. You may see:
-
-```text
-ingestion
-_kombu.binding.ingestion
-celery-task-meta-...
-```
-
-Meaning:
-
-- `ingestion`: queued messages list
-- `_kombu.binding.ingestion`: Celery queue binding metadata
-- `celery-task-meta-*`: task result metadata
-
-### Important Setting
-
-Local Flower uses:
-
-```env
-FLOWER_UNAUTHENTICATED_API=true
-```
-
-Do not expose that publicly in production.
-
-### Bottlenecks / Risks
-
-- Flower is an operator tool, not the source of truth.
-- Redis result metadata can accumulate.
-- For production, put Flower behind auth/internal network.
-
-## 13. Provider Configuration Flow
-
-### User/Operator Action
-
-Set provider/model environment variables in `.env`.
-
-### Files
-
-Settings:
-
-- `apps/api/app/config/settings.py`
-  - `llm_provider`
-  - `embedding_provider`
-  - `aicredits_base_url`
-  - `aicredits_api_key`
-  - `llm_model`
-  - `embedding_model`
-  - `embedding_dimensions`
-
-Provider factories:
-
-- `apps/api/app/features/embeddings/factory.py`
-  - `get_embedding_provider()`
-- `apps/api/app/features/llm/factory.py`
-  - `get_llm_provider()`
-
-Providers:
-
-- `apps/api/app/features/embeddings/aicredits_provider.py`
-  - `AICreditsEmbeddingProvider`
-- `apps/api/app/features/llm/aicredits_provider.py`
-  - `AICreditsLLMProvider`
-
-Provider API route:
-
-- `apps/api/app/api/providers.py`
-
-### Important Current Setup
-
-Current local/default embedding:
-
-```text
-EMBEDDING_MODEL=baai/bge-en-icl
-EMBEDDING_DIMENSIONS=4096
-```
-
-Migration:
-
-- `apps/api/alembic/versions/0003_embedding_dimension_4096.py`
-
-### Bottlenecks / Risks
-
-- pgvector `ivfflat` does not support vectors above 2000 dimensions.
-- Current 4096 setup uses exact cosine ordering.
-- If embedding model changes dimensions, schema must change too.
-- `AICreditsEmbeddingProvider._validate_dimensions()` catches mismatch early.
-
-## 14. Database Migration Flow
-
-### Operator Action
-
-Run:
-
-```bash
-pnpm run db:migrate
-```
-
-Create migration:
-
-```bash
-pnpm run db:migration -- -m "message"
-```
-
-### Files
+  - `queue:enqueue-pending`
 
 Scripts:
 
-- `apps/api/package.json`
-  - `db:init`
-  - `db:migrate`
-  - `db:migration`
-  - `db:current`
-  - `db:sql`
-- `apps/api/scripts/db_init.py`
+- `apps/api/scripts/redis_dev.py`
+  - starts/reuses local Redis.
+- `apps/api/scripts/wait_for_redis.py`
+  - waits until Redis is reachable.
+- `apps/api/scripts/enqueue_queued_jobs.py`
+  - loads DB jobs where `status=queued`.
+  - calls `enqueue_ingestion_job(job_id)` for each.
+- `apps/api/scripts/queue_inspect.py`
+  - prints queue list length and Celery/Kombu metadata keys.
+- `apps/api/scripts/run_celery_worker.py`
+  - starts Celery worker with `-Q <queue>`.
+- `apps/api/scripts/run_flower.py`
+  - starts Flower on `FLOWER_PORT`.
+  - defaults `FLOWER_UNAUTHENTICATED_API=true` locally.
 
-Alembic:
+Review notes:
+
+- Flower unauthenticated API is only acceptable for local dev. Production must
+  use auth or private networking.
+- Celery result metadata in Redis can grow unless expiration/result settings
+  are managed.
+- The worker imports API app code directly. That keeps the monorepo simple, but
+  means API and worker deploys must use the same code revision.
+
+## 18. Database Schema And Migrations
+
+Models:
+
+- `apps/api/app/models/user.py`
+  - `User`
+- `apps/api/app/models/source.py`
+  - `SourceType`
+  - `SourceStatus`
+  - `Source`
+- `apps/api/app/models/document.py`
+  - `Document`
+- `apps/api/app/models/chunk.py`
+  - `Chunk`
+- `apps/api/app/models/ingestion_job.py`
+  - `IngestionJobStatus`
+  - `IngestionJob`
+- `apps/api/app/models/chat_session.py`
+  - `ChatSession`
+- `apps/api/app/models/message.py`
+  - `MessageRole`
+  - `Message`
+
+Migrations:
+
+- `apps/api/alembic/versions/0001_initial_schema.py`
+  - creates vector extension.
+  - creates users, sources, documents, chunks, chat sessions, messages.
+  - creates `chunks.embedding` as `Vector(4096)`.
+- `apps/api/alembic/versions/0002_jobs_and_document_metadata.py`
+  - adds `users.name`.
+  - adds `documents.chunk_count`.
+  - adds `documents.metadata`.
+  - adds `chat_sessions.updated_at`.
+  - creates `ingestion_jobs`.
+- `apps/api/alembic/versions/0003_embedding_dimension_4096.py`
+  - migrates embedding dimension to 4096.
+  - drops old vector index.
+  - asserts existing embeddings match target dimensions.
+
+Important relationships:
+
+```text
+users 1 -> many sources
+users 1 -> many documents
+users 1 -> many chat_sessions
+users 1 -> many ingestion_jobs
+sources 1 -> 0/1 document
+documents 1 -> many chunks
+chat_sessions 1 -> many messages
+ingestion_jobs optionally -> source
+ingestion_jobs optionally -> document
+```
+
+Review notes:
+
+- There is no unique constraint preventing duplicate ingestion of the same
+  source for the same user.
+- Source deletion/cascade semantics should be reviewed alongside document
+  deletion.
+- `ingestion_jobs.updated_at` uses `onupdate` in the ORM model, but the
+  migration does not add a DB trigger. ORM updates should maintain it; direct
+  SQL updates will not.
+
+## 19. API Contract Summary
+
+All successful APIs generally return either:
+
+```json
+{ "data": ... }
+```
+
+or for message-style deletes:
+
+```json
+{ "message": "..." }
+```
+
+Frontend `request()` unwraps `payload.data ?? payload`.
+
+Public:
+
+- `GET /api/health`
+
+Auth:
+
+- `POST /api/auth/signup`
+- `POST /api/auth/login`
+
+Protected source/job/document/chat utilities:
+
+- `GET /api/providers`
+- `GET /api/sources/types`
+- `POST /api/sources/url`
+- `POST /api/sources/file`
+- `POST /api/sources/youtube` legacy synchronous YouTube ingestion.
+- `GET /api/jobs`
+- `GET /api/jobs/{job_id}`
+- `POST /api/jobs/{job_id}/retry`
+- `DELETE /api/jobs/{job_id}`
+- `DELETE /api/jobs/completed`
+- `GET /api/documents`
+- `DELETE /api/documents/{document_id}`
+- `POST /api/retrieval`
+- `GET /api/chat/sessions`
+- `GET /api/chat/sessions/{session_id}/messages`
+- `DELETE /api/chat/sessions/{session_id}`
+- `POST /api/chat`
+
+Review notes:
+
+- API has no OpenAPI auth helper docs beyond FastAPI generated schema.
+- There is no refresh endpoint despite refresh token generation.
+- There are no pagination params for documents, jobs, or chat sessions.
+
+## 20. Frontend Route Summary
+
+Routes:
+
+- `/`
+  - `apps/web/app/page.js`
+  - redirects to `/app/library`.
+- `/auth`
+  - `apps/web/app/auth/page.jsx`
+  - signup/login.
+- `/app/library`
+  - `apps/web/app/app/library/page.jsx`
+  - document list, search, delete.
+- `/app/sources`
+  - `apps/web/app/app/sources/page.jsx`
+  - URL and file source ingestion.
+- `/app/jobs`
+  - `apps/web/app/app/jobs/page.jsx`
+  - ingestion job status and actions.
+- `/app/chat`
+  - `apps/web/app/app/chat/page.jsx`
+  - conversations, ask, citations drawer.
+
+Shared UI:
+
+- `apps/web/src/components/Workspace.jsx`
+- `apps/web/src/components/Sidebar.jsx`
+- `apps/web/src/components/Topbar.jsx`
+- `apps/web/src/components/TypeTag.jsx`
+- `apps/web/app/globals.css`
+- `apps/web/src/lib/format.js`
+- `apps/web/src/lib/sources.js`
+
+Review notes:
+
+- Frontend is plain JavaScript, not TypeScript.
+- API responses are not runtime-validated on the frontend.
+- Store functions are broad and all live in one Zustand store; this is simple,
+  but may become hard to reason about as features grow.
+
+## 21. Provider Boundaries
+
+Embedding provider:
+
+- `apps/api/app/features/embeddings/base.py`
+- `apps/api/app/features/embeddings/factory.py`
+- `apps/api/app/features/embeddings/aicredits_provider.py`
+
+LLM provider:
+
+- `apps/api/app/features/llm/base.py`
+- `apps/api/app/features/llm/factory.py`
+- `apps/api/app/features/llm/aicredits_provider.py`
+
+Storage provider:
+
+- `apps/api/app/features/storage/base.py`
+- `apps/api/app/features/storage/factory.py`
+- `apps/api/app/features/storage/mega_provider.py`
+
+Review notes:
+
+- Storage provider files exist, but ingestion currently stores parsed document
+  state in Postgres and upload files on local disk. `mega_path` is present on
+  documents, but current ingestion passes `mega_path=None`.
+- If MEGA storage is intended for source files, wire it into upload ingestion
+  or remove dead storage wiring until needed.
+
+## 22. Testing
+
+Test files:
+
+- `apps/api/tests/unit/test_chat_graph.py`
+- `apps/api/tests/unit/test_chunker.py`
+- `apps/api/tests/unit/test_provider_factories.py`
+- `apps/api/tests/unit/test_security.py`
+- `apps/api/tests/unit/test_sources.py`
+- `apps/api/tests/unit/test_youtube_source.py`
+
+Commands:
+
+```bash
+pnpm run test --force
+pnpm --filter @kb/api test
+pnpm run build --force
+pnpm --filter @kb/web build
+```
+
+Review notes:
+
+- Current tests are mostly unit tests.
+- Missing or thin areas:
+  - API integration tests with auth and DB.
+  - Celery worker integration tests.
+  - File upload tests through `POST /sources/file`.
+  - Job retry/cancel/clear behavior tests.
+  - Retrieval tests against pgvector.
+  - Frontend component or Playwright smoke tests.
+
+## 23. Known Bottlenecks And Review Targets
+
+High priority:
+
+- Exact vector search on 4096-dimension embeddings will not scale well.
+- Embedding all chunks in one request risks provider payload/rate failures.
+- Local upload disk path requires API and worker shared filesystem.
+- No stale-running job recovery after worker crash.
+- Refresh tokens exist but no refresh flow exists.
+- Frontend stores access token in local persisted state.
+
+Medium priority:
+
+- No pagination for documents, jobs, sessions, or messages.
+- Jobs page polls every 2.5 seconds.
+- GitHub ingestion lacks auth/token support and exact per-chunk file path
+  provenance.
+- Citations are retrieved chunks, not necessarily answer-used citations.
+- Source cleanup on document delete should be clarified.
+- Duplicate source ingestion is allowed.
+
+Low priority / cleanup:
+
+- Legacy synchronous `/api/sources/youtube` route may be removed.
+- Storage/MEGA provider appears mostly unused in current ingestion flow.
+- Frontend source labels/styles can drift from backend catalog.
+- Frontend is not TypeScript and does not validate API response shape.
+
+## 24. Suggested Review Questions
+
+Ask the reviewing LLM/engineer:
+
+1. Which current implementation choices will fail first at 10k, 100k, and 1M
+   chunks?
+2. What is the safest production upload architecture if API and worker are
+   separate services?
+3. Should the product keep 4096-dimension embeddings, or switch to a smaller
+   model to regain pgvector ANN indexing?
+4. Should jobs be append-only state records instead of deleting queued jobs on
+   cancel?
+5. What is the minimal auth hardening path: refresh endpoint, httpOnly cookies,
+   CSRF, or shorter access tokens?
+6. How should citations be improved so each chunk knows exact PDF page,
+   GitHub file path, YouTube timestamp, or text-file line range?
+7. Should chat become streaming now, or remain request/response until retrieval
+   quality is improved?
+8. What should be removed as unused/dead code before more features are added?
+
+## 25. All Important Files By Area
+
+Root:
+
+- `package.json`: root pnpm scripts.
+- `pnpm-workspace.yaml`: workspace packages.
+- `turbo.json`: task definitions.
+- `requirements.txt`: Python dependencies.
+- `pyproject.toml`: Python tooling.
+- `.env.example`: environment template.
+- `README.md`: quick start.
+- `setup.md`: setup notes.
+- `arch.md`: architecture overview.
+- `CODE_GUIDE.md`: this handover.
+
+API app:
+
+- `apps/api/app/__init__.py`: API app package marker.
+- `apps/api/package.json`: API package scripts.
+- `apps/api/app/main.py`: FastAPI app factory.
+- `apps/api/app/config/settings.py`: settings/env.
+- `apps/api/app/db/base.py`: SQLAlchemy base.
+- `apps/api/app/db/session.py`: async engine/session.
+- `apps/api/app/db/deps.py`: DB dependency.
+- `apps/api/app/core/exceptions.py`: app exception types.
+- `apps/api/app/core/exception_handlers.py`: JSON error handling.
+- `apps/api/app/core/logging.py`: request logging.
+- `apps/api/app/core/security.py`: password/JWT helpers.
+- `apps/api/app/schemas/common.py`: shared API response schemas.
+
+API routes:
+
+- `apps/api/app/api/__init__.py`: API route package marker.
+- `apps/api/app/api/router.py`: router composition.
+- `apps/api/app/api/health.py`: health endpoint.
+- `apps/api/app/api/auth.py`: signup/login.
+- `apps/api/app/api/sources.py`: source catalog and ingestion creation.
+- `apps/api/app/api/jobs.py`: job list/actions.
+- `apps/api/app/api/documents.py`: library list/delete.
+- `apps/api/app/api/retrieval.py`: direct retrieval.
+- `apps/api/app/api/chat.py`: chat sessions/messages/ask.
+- `apps/api/app/api/providers.py`: provider config endpoint.
+
+API features:
+
+- `apps/api/app/features/auth/dependencies.py`: bearer-token current user.
+- `apps/api/app/features/auth/schemas.py`: auth schemas.
+- `apps/api/app/features/auth/service.py`: auth service.
+- `apps/api/app/features/ingestion/schemas.py`: source/job/document schemas.
+- `apps/api/app/features/sources/base/source.py`: source adapter interface.
+- `apps/api/app/features/sources/base/types.py`: raw source metadata types.
+- `apps/api/app/features/sources/catalog.py`: active/coming-soon source catalog.
+- `apps/api/app/features/sources/youtube/source.py`: YouTube adapter.
+- `apps/api/app/features/sources/youtube/transcript_loader.py`: transcript loading.
+- `apps/api/app/features/sources/github/source.py`: GitHub adapter.
+- `apps/api/app/features/sources/pdf/source.py`: PDF adapter.
+- `apps/api/app/features/sources/local_file/source.py`: text/markdown adapter.
+- `apps/api/app/features/chunking/chunker.py`: token chunker.
+- `apps/api/app/features/embeddings/base.py`: embedding interface.
+- `apps/api/app/features/embeddings/factory.py`: embedding factory.
+- `apps/api/app/features/embeddings/aicredits_provider.py`: embedding provider.
+- `apps/api/app/features/retrieval/schemas.py`: retrieval schemas.
+- `apps/api/app/features/retrieval/ranking.py`: score conversion.
+- `apps/api/app/features/retrieval/service.py`: retrieval service.
+- `apps/api/app/features/chat/schemas.py`: chat schemas.
+- `apps/api/app/features/chat/graph.py`: prompt/LLM boundary.
+- `apps/api/app/features/chat/service.py`: chat service.
+- `apps/api/app/features/llm/base.py`: LLM interface.
+- `apps/api/app/features/llm/factory.py`: LLM factory.
+- `apps/api/app/features/llm/aicredits_provider.py`: LLM provider.
+- `apps/api/app/features/storage/base.py`: storage interface.
+- `apps/api/app/features/storage/factory.py`: storage factory.
+- `apps/api/app/features/storage/mega_provider.py`: MEGA provider.
+
+API models:
+
+- `apps/api/app/models/user.py`
+- `apps/api/app/models/source.py`
+- `apps/api/app/models/document.py`
+- `apps/api/app/models/chunk.py`
+- `apps/api/app/models/ingestion_job.py`
+- `apps/api/app/models/chat_session.py`
+- `apps/api/app/models/message.py`
+- `apps/api/app/models/__init__.py`
+
+API repositories:
+
+- `apps/api/app/repositories/user_repository.py`
+- `apps/api/app/repositories/document_repository.py`
+- `apps/api/app/repositories/chunk_repository.py`
+- `apps/api/app/repositories/job_repository.py`
+- `apps/api/app/repositories/chat_repository.py`
+
+API services and queue:
+
+- `apps/api/app/services/document_service.py`: ingestion/document orchestration.
+- `apps/api/app/services/job_dispatcher.py`: DB job to Celery enqueue.
+- `apps/api/app/queue/__init__.py`: queue package marker.
+- `apps/api/app/queue/ingestion.py`: enqueue Celery ingestion task.
+- `apps/api/app/workers/celery_app.py`: Celery app config.
+- `apps/api/app/workers/ingestion_worker.py`: Celery ingestion task.
+
+API scripts:
+
+- `apps/api/scripts/setup_env.py`: shared `.venv` setup with lock.
+- `apps/api/scripts/db_init.py`: local DB create/init.
+- `apps/api/scripts/redis_dev.py`: local Redis helper.
+- `apps/api/scripts/wait_for_redis.py`: wait for Redis readiness.
+- `apps/api/scripts/enqueue_queued_jobs.py`: re-dispatch queued DB jobs.
+- `apps/api/scripts/queue_inspect.py`: inspect Redis/Celery keys.
+- `apps/api/scripts/run_celery_worker.py`: Celery worker wrapper.
+- `apps/api/scripts/run_flower.py`: Flower wrapper.
+
+Migrations:
 
 - `apps/api/alembic.ini`
 - `apps/api/alembic/env.py`
@@ -1345,425 +1385,81 @@ Alembic:
 - `apps/api/alembic/versions/0002_jobs_and_document_metadata.py`
 - `apps/api/alembic/versions/0003_embedding_dimension_4096.py`
 
-Models:
-
-- `apps/api/app/models/*.py`
-
-### Important Flow
-
-```text
-pnpm run db:migrate
--> apps/api/package.json script
--> setup_env.py
--> alembic upgrade head
--> alembic/env.py loads metadata/settings
--> migration files run
-```
-
-### Bottlenecks / Risks
-
-- Vector dimension changes are not automatic; they need migrations.
-- Existing embeddings may block dimension migration if incompatible.
-- Local DB URL placeholder is normalized in `settings.py`.
-
-## 15. Adding A New Source Flow
-
-### Developer Action
-
-Add a new ingestion source, for example website or DOCX.
-
-### Files To Touch
-
-1. New adapter:
-
-```text
-apps/api/app/features/sources/<name>/source.py
-```
-
-Implement:
-
-```python
-load(identifier)
-extract_text(raw)
-metadata(raw)
-```
-
-2. Source catalog:
-
-```text
-apps/api/app/features/sources/catalog.py
-```
-
-Turn the source active or add metadata.
-
-3. Source enum if new type does not exist:
-
-```text
-apps/api/app/models/source.py
-```
-
-Then add Alembic migration.
-
-4. Detection/dispatch:
-
-```text
-apps/api/app/services/document_service.py
-```
-
-Update:
-
-- `_detect_url_source_type`
-- `_detect_file_source_type`
-- `_source_for_job`
-
-5. Frontend:
-
-```text
-apps/web/app/app/sources/page.jsx
-apps/web/src/lib/sources.js
-```
-
-6. Tests:
-
-```text
-apps/api/tests/unit/test_sources.py
-```
-
-### Bottlenecks / Risks
-
-- Keep API route behavior job-based.
-- Do not parse/ingest in the API request.
-- Keep heavy work in Celery worker.
-
-## 16. Error Handling Flow
-
-### App Errors
-
-Files:
-
-- `apps/api/app/core/exceptions.py`
-- `apps/api/app/core/exception_handlers.py`
-
-Use app exceptions:
-
-- `ValidationError`
-- `AuthError`
-- `NotFoundError`
-- `ProviderError`
-
-### Ingestion Errors
-
-File:
-
-- `apps/api/app/services/document_service.py`
-  - `process_job`
-
-Failure path:
-
-```text
-exception
--> rollback
--> reload job
--> mark source failed if source exists
--> mark job failed with error
-```
-
-### Frontend Errors
-
-Files:
-
-- `apps/web/src/lib/api.js`
-  - throws API error message
-- pages use `toast.error(error.message)`
-
-### Bottlenecks / Risks
-
-- Worker failures are stored on `ingestion_jobs.error`.
-- Some errors can be long; repository truncates error to 2000 chars.
-- No global error boundary in frontend yet.
-
-## 17. Bottleneck Map By Flow
-
-### Ingestion
-
-Pressure points:
-
-- API reads upload into memory.
-- local disk upload storage.
-- source text is held in memory.
-- embeddings sent in one request.
-- no retries/backoff.
-- running job can get stuck if worker dies.
-
-Best next fixes:
-
-1. Batch embeddings.
-2. Add Celery retries/backoff.
-3. Add stale-running-job recovery.
-4. Move uploads to object storage.
-
-### Retrieval/Chat
-
-Pressure points:
-
-- 4096 exact vector search.
-- query embedding per request.
-- LLM request blocks HTTP response.
-- no streaming.
-
-Best next fixes:
-
-1. Decide search strategy: smaller indexed embeddings vs external vector DB.
-2. Add streaming chat.
-3. Cache query embeddings where useful.
-
-### Frontend
-
-Pressure points:
-
-- one broad Zustand store.
-- polling jobs every 2.5s.
-- unpaginated documents/jobs/sessions.
-
-Best next fixes:
-
-1. Split stores or use narrower selectors.
-2. Add pagination.
-3. Replace polling with SSE/WebSocket later.
-
-### Queue/Ops
-
-Pressure points:
-
-- Redis result metadata can grow.
-- Flower is unauthenticated locally.
-- worker health is not shown inside product UI.
-
-Best next fixes:
-
-1. Configure result expiration.
-2. Add internal admin jobs/worker health page.
-3. Add metrics for queue depth, duration, failures.
-
-## 18. Debugging By Symptom
-
-### `pnpm run dev` fails
-
-Check:
-
-```text
-apps/*/package.json
-apps/api/scripts/setup_env.py
-apps/api/scripts/redis_dev.py
-apps/api/scripts/wait_for_redis.py
-```
-
-### API starts but frontend cannot call it
-
-Check:
-
-```text
-apps/web/src/lib/api.js
-apps/api/app/config/settings.py
-.env CORS_ORIGINS
-```
-
-### Login fails
-
-Check:
-
-```text
-apps/api/app/api/auth.py
-apps/api/app/features/auth/service.py
-apps/api/app/core/security.py
-apps/api/app/repositories/user_repository.py
-```
-
-### Job stays queued
-
-Check:
-
-```bash
-pnpm run queue:inspect
-pnpm run worker:dev
-pnpm run queue:ui
-```
-
-Code:
-
-```text
-apps/api/app/services/job_dispatcher.py
-apps/api/app/queue/ingestion.py
-apps/api/app/workers/ingestion_worker.py
-apps/api/scripts/enqueue_queued_jobs.py
-```
-
-### Job fails
-
-Check DB:
-
-```sql
-select id, source_type, status, step, progress, error
-from ingestion_jobs
-order by created_at desc;
-```
-
-Code:
-
-```text
-apps/api/app/services/document_service.py
-apps/api/app/features/sources/<source>/source.py
-apps/api/app/features/embeddings/aicredits_provider.py
-```
-
-### Chat is slow
-
-Check:
-
-```text
-apps/api/app/features/retrieval/service.py
-apps/api/app/repositories/chunk_repository.py
-apps/api/app/features/llm/aicredits_provider.py
-```
-
-Likely causes:
-
-- vector search
-- embedding API
-- LLM API
-
-### Citation UI looks wrong
-
-Check:
-
-```text
-apps/api/app/features/chat/service.py
-apps/api/app/features/chat/schemas.py
-apps/web/app/app/chat/page.jsx
-```
-
-## 19. Files By Flow
-
-Auth:
-
-```text
-apps/web/app/auth/page.jsx
-apps/web/src/store/useSagaStore.js
-apps/web/src/lib/api.js
-apps/api/app/api/auth.py
-apps/api/app/features/auth/service.py
-apps/api/app/features/auth/dependencies.py
-apps/api/app/core/security.py
-apps/api/app/repositories/user_repository.py
-apps/api/app/models/user.py
-```
-
-Workspace load:
-
-```text
-apps/web/app/app/layout.jsx
-apps/web/src/components/Workspace.jsx
-apps/web/src/components/Sidebar.jsx
-apps/web/src/store/useSagaStore.js
-apps/api/app/api/documents.py
-apps/api/app/api/jobs.py
-apps/api/app/api/sources.py
-apps/api/app/api/chat.py
-```
-
-Ingestion:
-
-```text
-apps/web/app/app/sources/page.jsx
-apps/web/src/store/useSagaStore.js
-apps/web/src/lib/api.js
-apps/api/app/api/sources.py
-apps/api/app/services/document_service.py
-apps/api/app/services/job_dispatcher.py
-apps/api/app/queue/ingestion.py
-apps/api/app/workers/celery_app.py
-apps/api/app/workers/ingestion_worker.py
-apps/api/app/features/sources/*/source.py
-apps/api/app/features/chunking/chunker.py
-apps/api/app/features/embeddings/aicredits_provider.py
-apps/api/app/repositories/job_repository.py
-apps/api/app/repositories/document_repository.py
-apps/api/app/repositories/chunk_repository.py
-```
-
-Jobs:
-
-```text
-apps/web/app/app/jobs/page.jsx
-apps/web/src/store/useSagaStore.js
-apps/web/src/lib/api.js
-apps/api/app/api/jobs.py
-apps/api/app/repositories/job_repository.py
-apps/api/app/services/job_dispatcher.py
-```
-
-Library:
-
-```text
-apps/web/app/app/library/page.jsx
-apps/web/src/store/useSagaStore.js
-apps/web/src/lib/api.js
-apps/api/app/api/documents.py
-apps/api/app/services/document_service.py
-apps/api/app/repositories/document_repository.py
-```
-
-Chat:
-
-```text
-apps/web/app/app/chat/page.jsx
-apps/web/src/store/useSagaStore.js
-apps/web/src/lib/api.js
-apps/api/app/api/chat.py
-apps/api/app/features/chat/service.py
-apps/api/app/features/chat/graph.py
-apps/api/app/features/retrieval/service.py
-apps/api/app/repositories/chunk_repository.py
-apps/api/app/features/llm/aicredits_provider.py
-apps/api/app/repositories/chat_repository.py
-```
-
-Queue/Ops:
-
-```text
-apps/worker/package.json
-apps/redis/package.json
-apps/api/scripts/redis_dev.py
-apps/api/scripts/wait_for_redis.py
-apps/api/scripts/enqueue_queued_jobs.py
-apps/api/scripts/queue_inspect.py
-apps/api/scripts/run_celery_worker.py
-apps/api/scripts/run_flower.py
-```
-
-Migrations:
-
-```text
-apps/api/alembic/env.py
-apps/api/alembic/versions/0001_initial_schema.py
-apps/api/alembic/versions/0002_jobs_and_document_metadata.py
-apps/api/alembic/versions/0003_embedding_dimension_4096.py
-apps/api/app/models/*.py
-```
-
-## 20. Best Reading Order
-
-If you are new to the code, read in this order:
-
-1. `arch.md`
-2. this guide
-3. `apps/web/src/store/useSagaStore.js`
-4. `apps/web/src/lib/api.js`
-5. `apps/api/app/api/sources.py`
-6. `apps/api/app/services/document_service.py`
-7. `apps/api/app/workers/ingestion_worker.py`
-8. `apps/api/app/features/chat/service.py`
-9. `apps/api/app/features/retrieval/service.py`
-10. `apps/api/app/repositories/chunk_repository.py`
-
-That path covers the real product flows and the likely bottlenecks first.
+Web package:
+
+- `apps/web/package.json`: Next scripts.
+- `apps/web/next.config.js`: Next config.
+- `apps/web/jsconfig.json`: path aliases.
+- `apps/web/app/layout.js`: root layout.
+- `apps/web/app/page.js`: root redirect.
+- `apps/web/app/globals.css`: entire app styling/layout.
+- `apps/web/app/auth/page.jsx`: auth page.
+- `apps/web/app/app/layout.jsx`: protected app layout.
+- `apps/web/app/app/library/page.jsx`: library page.
+- `apps/web/app/app/sources/page.jsx`: sources page.
+- `apps/web/app/app/jobs/page.jsx`: jobs page.
+- `apps/web/app/app/chat/page.jsx`: chat page.
+- `apps/web/src/store/useSagaStore.js`: Zustand state/actions.
+- `apps/web/src/lib/api.js`: frontend API client.
+- `apps/web/src/lib/sources.js`: source styling/detection.
+- `apps/web/src/lib/format.js`: formatting helpers.
+- `apps/web/src/components/Workspace.jsx`: auth gate/shell.
+- `apps/web/src/components/Sidebar.jsx`: app nav and chat list.
+- `apps/web/src/components/Topbar.jsx`: route header.
+- `apps/web/src/components/TypeTag.jsx`: source type pill.
+
+Worker and Redis packages:
+
+- `apps/worker/package.json`: Celery worker and Flower commands.
+- `apps/redis/package.json`: local Redis command.
+
+Tests:
+
+- `apps/api/tests/unit/test_chat_graph.py`
+- `apps/api/tests/unit/test_chunker.py`
+- `apps/api/tests/unit/test_provider_factories.py`
+- `apps/api/tests/unit/test_security.py`
+- `apps/api/tests/unit/test_sources.py`
+- `apps/api/tests/unit/test_youtube_source.py`
+
+## 26. Fast Reading Order For Review
+
+Recommended order:
+
+1. `README.md`
+2. `arch.md`
+3. `package.json`
+4. `apps/api/app/config/settings.py`
+5. `apps/api/app/main.py`
+6. `apps/api/app/api/router.py`
+7. `apps/api/app/api/auth.py`
+8. `apps/api/app/api/sources.py`
+9. `apps/api/app/services/document_service.py`
+10. `apps/api/app/workers/celery_app.py`
+11. `apps/api/app/workers/ingestion_worker.py`
+12. `apps/api/app/features/sources/*/source.py`
+13. `apps/api/app/features/retrieval/service.py`
+14. `apps/api/app/features/chat/service.py`
+15. `apps/api/app/models/*.py`
+16. `apps/api/alembic/versions/*.py`
+17. `apps/web/src/lib/api.js`
+18. `apps/web/src/store/useSagaStore.js`
+19. `apps/web/app/app/sources/page.jsx`
+20. `apps/web/app/app/jobs/page.jsx`
+21. `apps/web/app/app/library/page.jsx`
+22. `apps/web/app/app/chat/page.jsx`
+
+## 27. Final Reviewer Output Wanted
+
+The ideal review should return:
+
+- Bugs or correctness risks first, with file/function references.
+- Security issues second.
+- Scalability bottlenecks third.
+- Deployment/hosting issues fourth.
+- Frontend/backend contract mismatches fifth.
+- Suggested implementation plan ordered by impact and effort.
+- Tests that should be added for each proposed fix.
+
+Do not only suggest broad architecture rewrites. Prefer concrete improvements
+that fit the current monorepo and root pnpm command workflow.
