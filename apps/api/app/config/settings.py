@@ -28,16 +28,25 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
+    refresh_cookie_name: str = "saga_refresh"
 
     llm_provider: str = "aicredits"
     embedding_provider: str = "aicredits"
     aicredits_base_url: str = "https://api.aicredits.in/v1"
     aicredits_api_key: str = Field(default="sk-replace-me", repr=False)
     llm_model: str = "openai/gpt-4o-mini"
-    embedding_model: str = "baai/bge-en-icl"
-    embedding_dimensions: int = 4096
+    embedding_model: str = "openai/text-embedding-3-small"
+    embedding_dimensions: int = 1536
 
-    storage_provider: str = "mega"
+    storage_provider: str = "s3"
+    s3_endpoint_url: str = "https://s3.filebase.io"
+    s3_bucket: str = ""
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = Field(default="", repr=False)
+    s3_force_path_style: bool = True
+    max_upload_bytes: int = 25 * 1024 * 1024
+    ingestion_stale_after_minutes: int = 30
     mega_email: str = ""
     mega_password: str = Field(default="", repr=False)
     mega_root_folder: str = "kb-documents"

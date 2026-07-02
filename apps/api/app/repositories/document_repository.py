@@ -48,14 +48,21 @@ class DocumentRepository:
         await self.db.flush()
         return document
 
-    async def list_for_user(self, user_id: uuid.UUID) -> list[Document]:
+    async def list_for_user(
+        self, user_id: uuid.UUID, limit: int = 50, offset: int = 0
+    ) -> tuple[list[Document], int]:
+        total_result = await self.db.execute(
+            select(func.count(Document.id)).where(Document.user_id == user_id)
+        )
         result = await self.db.execute(
             select(Document)
             .options(selectinload(Document.source))
             .where(Document.user_id == user_id)
             .order_by(Document.created_at.desc())
+            .limit(limit)
+            .offset(offset)
         )
-        return list(result.scalars().all())
+        return list(result.scalars().all()), int(total_result.scalar_one())
 
     async def update_chunk_count(self, document: Document) -> None:
         result = await self.db.execute(
@@ -75,5 +82,11 @@ class DocumentRepository:
     async def delete_for_user(self, document_id: uuid.UUID, user_id: uuid.UUID) -> bool:
         result = await self.db.execute(
             delete(Document).where(Document.id == document_id, Document.user_id == user_id)
+        )
+        return bool(result.rowcount)
+
+    async def delete_source_for_user(self, source_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        result = await self.db.execute(
+            delete(Source).where(Source.id == source_id, Source.user_id == user_id)
         )
         return bool(result.rowcount)

@@ -10,7 +10,7 @@ import { formatNumber, formatRelative, truncate } from "@/lib/format";
 import { useSagaStore } from "@/store/useSagaStore";
 
 export default function LibraryPage() {
-  const { documents, refreshDocuments, deleteDocument } = useSagaStore();
+  const { documents, documentsPage, refreshDocuments, loadMoreDocuments, deleteDocument } = useSagaStore();
   const [query, setQuery] = useState("");
   const [view, setView] = useState("table");
 
@@ -93,8 +93,14 @@ export default function LibraryPage() {
             ))}
           </div>
         )}
+        {documentsPage.has_more ? (
+          <div style={{ display: "flex", justifyContent: "center", marginTop: 18 }}>
+            <button className="secondary-btn" onClick={() => loadMoreDocuments()}>
+              Load more
+            </button>
+          </div>
+        ) : null}
       </div>
     </>
   );
 }
-

@@ -10,6 +10,13 @@ class DataResponse(BaseModel, Generic[T]):
     data: T
 
 
+class PaginatedData(BaseModel, Generic[T]):
+    items: list[T]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class MessageResponse(BaseModel):
     message: str
-

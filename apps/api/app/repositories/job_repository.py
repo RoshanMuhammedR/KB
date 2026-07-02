@@ -1,8 +1,8 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ingestion_job import IngestionJob, IngestionJobStatus
@@ -41,13 +41,20 @@ class JobRepository:
     async def get(self, job_id: uuid.UUID) -> IngestionJob | None:
         return await self.db.get(IngestionJob, job_id)
 
-    async def list_for_user(self, user_id: uuid.UUID) -> list[IngestionJob]:
+    async def list_for_user(
+        self, user_id: uuid.UUID, limit: int = 50, offset: int = 0
+    ) -> tuple[list[IngestionJob], int]:
+        total_result = await self.db.execute(
+            select(func.count(IngestionJob.id)).where(IngestionJob.user_id == user_id)
+        )
         result = await self.db.execute(
             select(IngestionJob)
             .where(IngestionJob.user_id == user_id)
             .order_by(IngestionJob.created_at.desc())
+            .limit(limit)
+            .offset(offset)
         )
-        return list(result.scalars().all())
+        return list(result.scalars().all()), int(total_result.scalar_one())
 
     async def mark_running(self, job: IngestionJob, step: str, progress: int) -> None:
         job.status = IngestionJobStatus.running
@@ -76,6 +83,23 @@ class JobRepository:
         job.error = error[:2000]
         job.completed_at = datetime.now(UTC)
         await self.db.flush()
+
+    async def mark_stale_running_failed(self, older_than_minutes: int) -> int:
+        cutoff = datetime.now(UTC) - timedelta(minutes=older_than_minutes)
+        result = await self.db.execute(
+            select(IngestionJob).where(
+                IngestionJob.status == IngestionJobStatus.running,
+                IngestionJob.updated_at < cutoff,
+            )
+        )
+        jobs = list(result.scalars().all())
+        for job in jobs:
+            job.status = IngestionJobStatus.failed
+            job.step = "Failed"
+            job.error = "Job became stale while running. Please retry."
+            job.completed_at = datetime.now(UTC)
+        await self.db.flush()
+        return len(jobs)
 
     async def reset(self, job: IngestionJob) -> None:
         job.status = IngestionJobStatus.queued

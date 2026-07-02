@@ -12,7 +12,7 @@ import { useSagaStore } from "@/store/useSagaStore";
 const TABS = ["all", "active", "completed", "failed"];
 
 export default function JobsPage() {
-  const { jobs, refreshJobs, retryJob, cancelJob, clearCompleted } = useSagaStore();
+  const { jobs, jobsPage, refreshJobs, loadMoreJobs, retryJob, cancelJob, clearCompleted } = useSagaStore();
   const [tab, setTab] = useState("all");
 
   useEffect(() => {
@@ -90,6 +90,13 @@ export default function JobsPage() {
             ))}
           </div>
         )}
+        {jobsPage.has_more ? (
+          <div style={{ display: "flex", justifyContent: "center", marginTop: 18 }}>
+            <button className="secondary-btn" onClick={() => loadMoreJobs()}>
+              Load more
+            </button>
+          </div>
+        ) : null}
       </div>
     </>
   );
@@ -98,4 +105,3 @@ export default function JobsPage() {
 function Stat({ label, value }) {
   return <div className="card"><div className="tiny mono">{label}</div><div style={{ fontSize: 28, fontWeight: 750 }}>{value}</div></div>;
 }
-

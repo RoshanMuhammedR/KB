@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ValidationError
+from app.config.settings import settings
 from app.db.deps import get_db
 from app.features.auth.dependencies import get_current_user
 from app.features.ingestion.schemas import (
@@ -19,6 +20,18 @@ from app.services.job_dispatcher import dispatch_ingestion_job
 
 
 router = APIRouter(prefix="/sources", tags=["sources"])
+
+
+async def read_limited_upload(file: UploadFile) -> bytes:
+    content = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        content.extend(chunk)
+        if len(content) > settings.max_upload_bytes:
+            raise ValidationError("Uploaded file is too large")
+    return bytes(content)
 
 
 @router.get("/types", response_model=DataResponse[list[SourceTypeInfo]])
@@ -50,8 +63,13 @@ async def ingest_file(
 ) -> DataResponse[JobResponse]:
     if source_type and source_type not in {SourceType.pdf.value, SourceType.local_file.value}:
         raise ValidationError("Only PDF, .txt, and .md files are supported")
-    content = await file.read()
-    response = await DocumentService(db).create_file_job(user, file.filename or "upload", content)
+    content = await read_limited_upload(file)
+    response = await DocumentService(db).create_file_job(
+        user,
+        file.filename or "upload",
+        content,
+        file.content_type,
+    )
     response = await dispatch_ingestion_job(db, user.id, response.id)
     return DataResponse(data=response)
 

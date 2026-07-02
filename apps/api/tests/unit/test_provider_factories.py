@@ -9,7 +9,7 @@ from app.features.llm.factory import get_llm_provider
 def test_default_embedding_provider_is_aicredits() -> None:
     provider = get_embedding_provider()
 
-    assert provider.dimensions == 4096
+    assert provider.dimensions == 1536
 
 
 def test_embedding_provider_rejects_unexpected_dimensions() -> None:

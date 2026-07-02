@@ -1,4 +1,5 @@
 import uuid
+import re
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,7 @@ class ChatService:
         )
         retrieval = await self.retrieval.retrieve(user, message, limit=limit)
         answer = await run_rag_graph(message, retrieval.results, self.llm_provider)
+        cited_results = self._cited_results(answer, retrieval.results)
         citations = [
             ChatCitation(
                 chunk_id=result.chunk_id,
@@ -44,7 +46,7 @@ class ChatService:
                 score=result.score,
                 metadata=result.metadata,
             )
-            for result in retrieval.results
+            for result in cited_results
         ]
 
         await self.chats.add_message(session.id, MessageRole.user, message)
@@ -57,8 +59,10 @@ class ChatService:
         await self.db.commit()
         return ChatResponse(chat_session_id=str(session.id), answer=answer, citations=citations)
 
-    async def list_sessions(self, user: User) -> list[ChatSessionResponse]:
-        sessions = await self.chats.list_sessions(user.id)
+    async def list_sessions(
+        self, user: User, limit: int = 50, offset: int = 0
+    ) -> tuple[list[ChatSessionResponse], int]:
+        sessions, total = await self.chats.list_sessions(user.id, limit=limit, offset=offset)
         return [
             ChatSessionResponse(
                 id=str(session.id),
@@ -67,14 +71,16 @@ class ChatService:
                 updated_at=session.updated_at,
             )
             for session in sessions
-        ]
+        ], total
 
-    async def list_messages(self, user: User, chat_session_id: str) -> list[ChatMessageResponse]:
+    async def list_messages(
+        self, user: User, chat_session_id: str, limit: int = 50, offset: int = 0
+    ) -> tuple[list[ChatMessageResponse], int]:
         session_id = uuid.UUID(chat_session_id)
         session = await self.chats.get_session_for_user(session_id, user.id)
         if not session:
             raise NotFoundError("Chat session not found")
-        messages = await self.chats.list_messages(session_id)
+        messages, total = await self.chats.list_messages(session_id, limit=limit, offset=offset)
         return [
             ChatMessageResponse(
                 id=str(message.id),
@@ -84,7 +90,7 @@ class ChatService:
                 created_at=message.created_at,
             )
             for message in messages
-        ]
+        ], total
 
     async def delete_session(self, user: User, chat_session_id: str) -> None:
         deleted = await self.chats.delete_session(uuid.UUID(chat_session_id), user.id)
@@ -95,9 +101,19 @@ class ChatService:
     def _citation_locator(self, metadata: dict[str, object]) -> str | None:
         if page := metadata.get("page"):
             return f"p. {page}"
+        if path := metadata.get("file_path"):
+            return str(path)
         if path := metadata.get("file_paths"):
             if isinstance(path, list) and path:
                 return str(path[0])
         if start := metadata.get("token_start"):
             return f"token {start}"
         return None
+
+    def _cited_results(self, answer: str, results):
+        indexes = []
+        for match in re.findall(r"\[(\d+)\]", answer):
+            index = int(match) - 1
+            if 0 <= index < len(results) and index not in indexes:
+                indexes.append(index)
+        return [results[index] for index in indexes]

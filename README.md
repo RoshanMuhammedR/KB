@@ -53,8 +53,8 @@ pnpm run start
 ```
 
 Set `PORT`, `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET_KEY`,
-`AICREDITS_API_KEY`, and the other variables from `.env.example` in the
-hosting provider.
+`AICREDITS_API_KEY`, Filebase S3 credentials, and the other variables from
+`.env.example` in the hosting provider.
 
 For deploy migrations, run `pnpm run db:migrate` as the release/pre-start
 command if your host supports one.
@@ -62,6 +62,9 @@ command if your host supports one.
 Run API, web, worker, Redis, and Postgres as separate services in production.
 Postgres remains the source of truth for job state; Redis is used for queue
 dispatch.
+Uploads are staged in Filebase through the S3-compatible endpoint
+`https://s3.filebase.io`, so the API and worker do not need a shared local
+filesystem.
 For production Flower access, put authentication in front of it or configure
 Flower auth instead of leaving `FLOWER_UNAUTHENTICATED_API=true`.
 

@@ -20,11 +20,15 @@ export default function ChatPage() {
   const {
     documents,
     sessions,
+    sessionsPage,
     messages,
+    messagesPage,
     activeSessionId,
     loading,
     loadSessions,
+    loadMoreSessions,
     selectSession,
+    loadMoreMessages,
     newChat,
     ask,
     refreshDocuments,
@@ -64,10 +68,16 @@ export default function ChatPage() {
               {truncate(session.title, 34)}
             </button>
           ))}
+          {sessionsPage.has_more ? (
+            <button className="ghost-btn" onClick={() => loadMoreSessions()}>Load more</button>
+          ) : null}
         </aside>
         <section className="chat-thread">
           <div className="message-scroll">
             <div className="messages">
+              {messagesPage.has_more ? (
+                <button className="ghost-btn" onClick={() => loadMoreMessages()}>Load earlier</button>
+              ) : null}
               {messages.length === 0 ? (
                 <EmptyChat readyCount={readyDocs.length} onAsk={send} />
               ) : messages.map((message) => (

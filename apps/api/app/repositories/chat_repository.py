@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.chat_session import ChatSession
@@ -26,13 +26,20 @@ class ChatRepository:
         await self.db.flush()
         return session
 
-    async def list_sessions(self, user_id: uuid.UUID) -> list[ChatSession]:
+    async def list_sessions(
+        self, user_id: uuid.UUID, limit: int = 50, offset: int = 0
+    ) -> tuple[list[ChatSession], int]:
+        total_result = await self.db.execute(
+            select(func.count(ChatSession.id)).where(ChatSession.user_id == user_id)
+        )
         result = await self.db.execute(
             select(ChatSession)
             .where(ChatSession.user_id == user_id)
             .order_by(ChatSession.updated_at.desc())
+            .limit(limit)
+            .offset(offset)
         )
-        return list(result.scalars().all())
+        return list(result.scalars().all()), int(total_result.scalar_one())
 
     async def get_session_for_user(
         self, chat_session_id: uuid.UUID, user_id: uuid.UUID
@@ -62,13 +69,20 @@ class ChatRepository:
         await self.db.flush()
         return message
 
-    async def list_messages(self, chat_session_id: uuid.UUID) -> list[Message]:
+    async def list_messages(
+        self, chat_session_id: uuid.UUID, limit: int = 50, offset: int = 0
+    ) -> tuple[list[Message], int]:
+        total_result = await self.db.execute(
+            select(func.count(Message.id)).where(Message.chat_session_id == chat_session_id)
+        )
         result = await self.db.execute(
             select(Message)
             .where(Message.chat_session_id == chat_session_id)
             .order_by(Message.created_at.asc())
+            .limit(limit)
+            .offset(offset)
         )
-        return list(result.scalars().all())
+        return list(result.scalars().all()), int(total_result.scalar_one())
 
     async def delete_session(self, chat_session_id: uuid.UUID, user_id: uuid.UUID) -> bool:
         result = await self.db.execute(

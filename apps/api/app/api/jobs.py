@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundError, ValidationError
@@ -10,7 +10,8 @@ from app.features.ingestion.schemas import JobResponse
 from app.models.ingestion_job import IngestionJobStatus
 from app.models.user import User
 from app.repositories.job_repository import JobRepository
-from app.schemas.common import DataResponse, MessageResponse
+from app.config.settings import settings
+from app.schemas.common import DataResponse, MessageResponse, PaginatedData
 from app.services.document_service import DocumentService
 from app.services.job_dispatcher import dispatch_ingestion_job
 
@@ -18,14 +19,27 @@ from app.services.job_dispatcher import dispatch_ingestion_job
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 
-@router.get("", response_model=DataResponse[list[JobResponse]])
+@router.get("", response_model=DataResponse[PaginatedData[JobResponse]])
 async def list_jobs(
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> DataResponse[list[JobResponse]]:
+) -> DataResponse[PaginatedData[JobResponse]]:
+    jobs_repo = JobRepository(db)
+    if await jobs_repo.mark_stale_running_failed(settings.ingestion_stale_after_minutes):
+        await db.commit()
     service = DocumentService(db)
-    jobs = await JobRepository(db).list_for_user(user.id)
-    return DataResponse(data=[service.serialize_job(job) for job in jobs])
+    jobs, total = await jobs_repo.list_for_user(user.id, limit=limit, offset=offset)
+    return DataResponse(
+        data=PaginatedData(
+            items=[service.serialize_job(job) for job in jobs],
+            total=total,
+            limit=limit,
+            offset=offset,
+            has_more=offset + len(jobs) < total,
+        )
+    )
 
 
 @router.delete("/completed", response_model=MessageResponse)
@@ -62,6 +76,7 @@ async def retry_job(
         raise NotFoundError("Job not found")
     if job.status not in {IngestionJobStatus.failed, IngestionJobStatus.cancelled}:
         raise ValidationError("Only failed or cancelled jobs can be retried")
+    await DocumentService(db).cleanup_job_artifacts_for_retry(job)
     await jobs.reset(job)
     await db.commit()
     await db.refresh(job)

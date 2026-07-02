@@ -27,12 +27,13 @@ api       FastAPI HTTP API
 worker    Celery worker process
 redis     queue broker
 postgres  durable app data + pgvector chunks
+filebase  S3-compatible upload staging
 ```
 
 In local development, `pnpm run dev` starts all workspace dev processes. In
-production, run `web`, `api`, `worker`, `redis`, and `postgres` as separate
-services. Postgres is always the source of truth for job state; Redis is only
-used to dispatch work to workers.
+production, run `web`, `api`, `worker`, `redis`, `postgres`, and Filebase S3
+storage as separate services. Postgres is always the source of truth for job
+state; Redis is only used to dispatch work to workers.
 
 ## Request Lifecycle
 
@@ -65,8 +66,10 @@ route groups are:
 flowchart TD
   User["POST /sources/url or /sources/file"] --> API["FastAPI"]
   API --> Job["ingestion_jobs row"]
+  API --> Filebase["Filebase S3 upload object"]
   API --> Redis["Redis queue"]
   Redis --> Worker["Celery worker"]
+  Worker --> Filebase
   Worker --> Source["Source adapter"]
   Source --> Chunker["TokenChunker"]
   Chunker --> Embed["EmbeddingProvider"]
@@ -74,10 +77,11 @@ flowchart TD
   Worker --> Job
 ```
 
-Postgres is the durable job state and Redis is only the dispatch layer. The
-worker re-enqueues queued DB jobs when it starts, so queue loss does not erase
-job history. LangChain is only used at the YouTube transcript boundary. Raw
-LangChain documents are converted into `RawDocument` immediately.
+Postgres is the durable job state and Redis is only the dispatch layer. File
+uploads are staged in Filebase through S3-compatible object storage before the
+job is queued, so the API and worker can run as separate services without a
+shared filesystem. LangChain is only used at the YouTube transcript boundary.
+Raw LangChain documents are converted into `RawDocument` immediately.
 
 The active source adapters are:
 
@@ -98,8 +102,9 @@ failed/cancelled -> queued, when retried
 ```
 
 Queued jobs can be cancelled before a worker starts them. Failed or cancelled
-jobs can be retried; retry resets the Postgres job row and enqueues a new Redis
-message.
+jobs can be retried; retry cleans partial source/document/chunk rows, resets the
+Postgres job row, and enqueues a new Redis message. Running jobs older than
+`INGESTION_STALE_AFTER_MINUTES` are marked failed so they can be retried.
 
 ## Retrieval Pipeline
 
@@ -112,13 +117,10 @@ flowchart TD
 ```
 
 The embedding model and vector dimensions are environment-driven. Current local
-defaults use `baai/bge-en-icl` with `4096` dimensions.
-
-Because pgvector `ivfflat` indexes do not support vectors above 2000 dimensions,
-the current 4096-dimension setup uses exact cosine ordering rather than an ANN
-index. If the embedding provider/model changes, update `EMBEDDING_MODEL`,
-`EMBEDDING_DIMENSIONS`, and add a migration for the `chunks.embedding` vector
-dimension.
+defaults use `openai/text-embedding-3-small` with `1536` dimensions, allowing a
+pgvector `ivfflat` cosine index on `chunks.embedding`. If the embedding provider
+or model changes, update `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`, reset or
+re-ingest development data, and keep the vector migration in sync.
 
 ## Chat Pipeline
 
@@ -136,8 +138,10 @@ replace `features/chat/graph.py` without route churn.
 
 Chat citations are stored with assistant messages and include display-ready
 metadata: document title, source type, snippet, score, and locator metadata.
-The frontend renders citations as compact badges and opens citation details in
-a side drawer.
+The LLM is prompted to cite retrieved chunks with inline markers such as `[1]`;
+the API returns only retrieved chunks referenced by valid markers. The frontend
+renders those citations as compact badges and opens citation details in a side
+drawer.
 
 ## Queue Operations
 
@@ -170,9 +174,14 @@ Important backend environment variables:
 - `INGESTION_QUEUE_NAME`: queue name, default `ingestion`.
 - `FLOWER_PORT`, `FLOWER_UNAUTHENTICATED_API`: local Flower dashboard config.
 - `JWT_SECRET_KEY`: JWT signing key.
+- `REFRESH_COOKIE_NAME`: httpOnly refresh cookie name.
 - `AICREDITS_API_KEY`, `AICREDITS_BASE_URL`: provider access.
 - `LLM_MODEL`: chat model.
 - `EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`: embedding model and vector size.
+- `STORAGE_PROVIDER=s3`, `S3_ENDPOINT_URL=https://s3.filebase.io`, `S3_BUCKET`,
+  `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`: Filebase upload staging.
+- `MAX_UPLOAD_BYTES`: API upload cap, default 25 MB.
+- `INGESTION_STALE_AFTER_MINUTES`: stale running job threshold.
 - `CORS_ORIGINS`: allowed frontend origins.
 
 ## Adding A Source

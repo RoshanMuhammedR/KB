@@ -32,6 +32,12 @@ class ChunkRepository:
         await self.db.flush()
         return rows
 
+    async def delete_for_document(self, document_id: uuid.UUID) -> None:
+        rows = await self.db.execute(select(Chunk).where(Chunk.document_id == document_id))
+        for chunk in rows.scalars().all():
+            await self.db.delete(chunk)
+        await self.db.flush()
+
     async def similarity_search(
         self,
         user_id: uuid.UUID,
@@ -47,4 +53,3 @@ class ChunkRepository:
             .limit(limit)
         )
         return [(row[0], float(row[1])) for row in result.all()]
-
